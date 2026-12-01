@@ -34,10 +34,14 @@ jobs:
           set +e
           python - <<'PY' > migration_roundtrip.log 2>&1
           import os, subprocess, sys
+          from pathlib import Path
           import pgserver
           import psycopg
 
-          PGDATA = ".pgdata_migration_check"
+          # Caminho ABSOLUTO: libpq exige isso pro socket Unix (mesmo
+          # motivo documentado em tests/conftest.py — um caminho relativo
+          # aqui reproduz o erro "Is the server running on that host...".
+          PGDATA = str(Path.cwd() / ".pgdata_migration_check")
           srv = pgserver.get_server(PGDATA)
           srv.psql("CREATE DATABASE nexasalon_migration_check;")
           url = f"postgresql+psycopg://postgres:@/nexasalon_migration_check?host={PGDATA}"
