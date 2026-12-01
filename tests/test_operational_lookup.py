@@ -103,6 +103,24 @@ def test_services_lookup_so_lista_servicos_ativos(client_as, org_a_actor):
     assert all(item["id"] != service["id"] for item in resp.json())
 
 
+def test_services_lookup_cobre_o_default_novo_de_professional_pos_0064(client_as, org_a_actor):
+    """Migration 0064 troca o default de PROFESSIONAL: perde
+    `services.view`, ganha `services.lookup`. Guarda de regressão pra
+    Agenda/NewAppointmentDrawer, que resolvem serviço via
+    `GET /services/lookup` — não pode quebrar pra um profissional
+    "de fábrica" (ver tests/test_services_rbac.py pra cobertura completa
+    dessa troca)."""
+    c = client_as(org_a_actor)
+    service = c.post(
+        "/api/v1/services", json={"name": "Corte", "default_duration_minutes": 30, "default_price": "50.00"}
+    ).json()
+
+    professional_padrao = _restricted(org_a_actor, permissions={"agenda.view_own", "agenda.edit", "services.lookup"})
+    resp = client_as(professional_padrao).get("/api/v1/services/lookup")
+    assert resp.status_code == 200, resp.text
+    assert any(item["id"] == service["id"] for item in resp.json())
+
+
 # ---------------------------------------------------------------------
 # Migration 0030 — concessão de fábrica (só OWNER/ADMIN, nunca
 # RECEPTIONIST/PROFESSIONAL "de brinde") — cobertura complementar à de

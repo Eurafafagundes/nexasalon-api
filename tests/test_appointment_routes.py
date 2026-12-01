@@ -240,6 +240,45 @@ def test_view_own_via_http(client_as, org_a_actor):
     assert resp.status_code == 200
 
 
+def test_view_own_ve_o_nome_real_da_cliente_sem_nenhum_dado_de_contato(client_as, org_a_actor):
+    """Rodada "Nome da cliente na Agenda": um ator só com
+    `agenda.view_own` (sem `clients.view`/`clients.view_contact_data`)
+    já vê o NOME real da cliente — nunca o texto fixo "Cliente" — tanto
+    em `GET /agenda` quanto em `GET /appointments/{id}`. `name` nunca é
+    sensível (`core/client_privacy.py` nunca o mascara); o que continua
+    bloqueado é qualquer outro dado de contato/cadastro, que nem existe
+    nesses dois schemas."""
+    c = client_as(org_a_actor)
+    branch, professional, service, client = _setup_agenda(c)
+    resp = c.post(
+        "/api/v1/appointments",
+        json={
+            "branch_id": branch["id"], "client_id": client["id"],
+            "items": [{"professional_id": professional["id"], "service_id": service["id"], "start_at": _START}],
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    appointment_id = resp.json()["id"]
+
+    owner_prof = _restricted_actor(
+        org_a_actor, permissions={"agenda.view_own"}, professional_id=uuid.UUID(professional["id"])
+    )
+    restricted_client = client_as(owner_prof)
+
+    detail_resp = restricted_client.get(f"/api/v1/appointments/{appointment_id}")
+    assert detail_resp.status_code == 200, detail_resp.text
+    detail_body = detail_resp.json()
+    assert detail_body["client_name"] == client["name"]
+    assert not any(key in detail_body for key in ("phone", "whatsapp", "email", "cpf", "address_line"))
+
+    agenda_resp = restricted_client.get("/api/v1/agenda", params={"date": _START[:10]})
+    assert agenda_resp.status_code == 200, agenda_resp.text
+    agenda_items = agenda_resp.json()
+    assert len(agenda_items) == 1
+    assert agenda_items[0]["client_name"] == client["name"]
+    assert not any(key in agenda_items[0] for key in ("phone", "whatsapp", "email", "cpf", "address_line"))
+
+
 def test_force_overlap_sem_permissao_via_http_gera_403(client_as, org_a_actor):
     c = client_as(org_a_actor)
     branch, professional, service, client = _setup_agenda(c)

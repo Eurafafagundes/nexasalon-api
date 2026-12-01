@@ -11,6 +11,7 @@ from nexasalon_api.core.exceptions import ValidationDomainError
 from nexasalon_api.models.enums import AppointmentStatus
 from nexasalon_api.repositories import (
     branch_repo,
+    client_repo,
     organization_repo,
     working_hours_repo,
 )
@@ -46,12 +47,13 @@ def _resolve_day_range(
     return start, end
 
 
-def _to_agenda_item_read(item) -> AgendaItemRead:
+def _to_agenda_item_read(item, client_name: str) -> AgendaItemRead:
     return AgendaItemRead(
         id=item.id,
         appointment_id=item.appointment_id,
         branch_id=item.appointment.branch_id,
         client_id=item.appointment.client_id,
+        client_name=client_name,
         service_id=item.service_id,
         professional_id=item.professional_id,
         start_at=item.start_at,
@@ -86,7 +88,15 @@ def get_agenda(
         session, actor, date_from=range_start, date_to=range_end, branch_id=branch_id,
         professional_id=professional_id, service_id=service_id, status=status,
     )
-    return [_to_agenda_item_read(item) for item in items]
+    # Resolve o nome de TODAS as clientes da página numa única consulta
+    # em lote (nunca uma query por item) — ver docstring de
+    # `client_repo.list_by_ids`.
+    client_ids = {item.appointment.client_id for item in items}
+    client_names = {c.id: c.name for c in client_repo.list_by_ids(session, actor.organization_id, client_ids)}
+    return [
+        _to_agenda_item_read(item, client_names.get(item.appointment.client_id, "Cliente"))
+        for item in items
+    ]
 
 
 @router.get(

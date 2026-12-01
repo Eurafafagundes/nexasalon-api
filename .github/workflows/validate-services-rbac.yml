@@ -1,0 +1,75 @@
+name: Validação — permissões de Serviços e nome da cliente na Agenda
+
+# Só dispara nesta branch exclusiva de validação — nunca em main, nunca
+# em push normal de outra branch. NÃO aciona deploy no Render nem na
+# Vercel (nenhuma das duas plataformas observa esta branch).
+on:
+  push:
+    branches:
+      - test/validacao-services-rbac-0064
+  workflow_dispatch: {}
+
+jobs:
+  services-rbac-validation:
+    name: RBAC de Serviços (migration 0064) + nome da cliente na Agenda
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "Instalar dependências (extras de dev: pgserver, pytest, httpx)"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # Nenhuma credencial/dado de produção entra aqui: pgserver sobe um
+      # Postgres ISOLADO e TEMPORÁRIO (processo embutido, apagado ao fim
+      # do job), com um papel de banco criado do zero — nunca aponta pro
+      # Neon. `tests/conftest.py` aplica "heads" (0064 inclusa) antes de
+      # qualquer teste rodar.
+      - name: Migration 0064 — PROFESSIONAL perde services.view, ganha services.lookup
+        run: |
+          set +e
+          pytest tests/test_services_rbac.py tests/test_operational_lookup.py -v > pytest_services.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_services.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Lista completa de falhas - services RBAC::$summary"
+            encoded=$(tail -n 100 pytest_services.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=pytest services RBAC falhou (exit $code) - ultimas 100 linhas::$encoded"
+          fi
+          exit $code
+
+      - name: Nome da cliente na Agenda (agenda.view_own sem clients.view)
+        run: |
+          set +e
+          pytest tests/test_appointment_routes.py -v > pytest_appointments.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_appointments.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Lista completa de falhas - appointment_routes::$summary"
+            encoded=$(tail -n 100 pytest_appointments.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=pytest appointment_routes falhou (exit $code) - ultimas 100 linhas::$encoded"
+          fi
+          exit $code
+
+      # Regressão de todo o módulo de Agenda/Agendamentos — confirma que
+      # adicionar `client_name` aos schemas não quebrou nenhum teste
+      # existente (nenhum assertion de schema completo, mas testes de
+      # fluxo completo são sensíveis a campos novos inesperados em alguns
+      # casos).
+      - name: Regressão — Agenda e Agendamentos completos
+        run: |
+          set +e
+          pytest tests/test_agenda.py tests/test_agenda_access.py tests/test_appointments.py tests/test_client_privacy.py -v > pytest_regression.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_regression.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Lista completa de falhas - regressao Agenda/Agendamentos::$summary"
+            encoded=$(tail -n 100 pytest_regression.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=pytest regressao falhou (exit $code) - ultimas 100 linhas::$encoded"
+          fi
+          exit $code

@@ -191,6 +191,12 @@ class AppointmentRead(BaseModel):
     organization_id: uuid.UUID
     branch_id: uuid.UUID
     client_id: uuid.UUID
+    # Rodada "Nome da cliente na Agenda": não existe como atributo do
+    # `Appointment` ORM (por isso o default) — sempre preenchido
+    # explicitamente via `.model_copy(update={...})` em `api/v1/
+    # appointments.py::_to_appointment_read`, nunca mascarado (ver
+    # `core/client_privacy.py`, que nunca mascara `name`).
+    client_name: str = "Cliente"
     status: AppointmentStatus
     source: AppointmentSource
     notes: str | None

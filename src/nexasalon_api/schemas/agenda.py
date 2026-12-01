@@ -19,12 +19,21 @@ class AgendaItemRead(BaseModel):
     `appointments.source` já existente (nenhuma migration nova) — só
     passou a ser exposta aqui pra que a Comanda aberta a partir da
     própria tela da Agenda também saiba se o agendamento veio da
-    página pública, sem precisar de um fetch extra."""
+    página pública, sem precisar de um fetch extra.
+
+    `client_name` (rodada "Nome da cliente na Agenda"): o profissional
+    que só tem `agenda.view_own`/`agenda.view_all` (sem `clients.view`/
+    `clients.lookup`) passa a ver o nome de verdade em vez do texto fixo
+    "Cliente" — `core/client_privacy.py` nunca mascara `name` (só
+    contato), então não há nenhuma permissão nova envolvida aqui, só
+    parar de depender de uma busca separada e mais restrita às rotas de
+    Clientes."""
 
     id: uuid.UUID
     appointment_id: uuid.UUID
     branch_id: uuid.UUID
     client_id: uuid.UUID
+    client_name: str
     service_id: uuid.UUID
     professional_id: uuid.UUID
     start_at: datetime

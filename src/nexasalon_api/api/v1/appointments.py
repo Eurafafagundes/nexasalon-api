@@ -27,6 +27,16 @@ _cancel = require_permission("agenda.cancel")
 _view = require_any_permission("agenda.view_own", "agenda.view_all")
 
 
+def _to_appointment_read(session: Session, actor: ActorContext, appointment) -> AppointmentRead:
+    """Preenche `client_name` a partir de `Client.name` (nunca mascarado
+    — ver `core/client_privacy.py`), guardado só pela mesma permissão de
+    agenda que já protege a rota, nunca `clients.view`/`clients.lookup`."""
+    client = client_repo.get(session, actor.organization_id, appointment.client_id)
+    return AppointmentRead.model_validate(appointment).model_copy(
+        update={"client_name": client.name if client is not None else "Cliente"}
+    )
+
+
 @router.post("", response_model=AppointmentRead, status_code=status.HTTP_201_CREATED, summary="Criar agendamento")
 def create_appointment(
     payload: AppointmentCreate,
@@ -34,7 +44,7 @@ def create_appointment(
     actor: ActorContext = Depends(_create),
 ) -> AppointmentRead:
     appointment = appointments_service.create_appointment(session, actor, payload)
-    return AppointmentRead.model_validate(appointment)
+    return _to_appointment_read(session, actor, appointment)
 
 
 @router.get("/{appointment_id}", response_model=AppointmentRead, summary="Detalhar agendamento")
@@ -44,7 +54,7 @@ def get_appointment(
     actor: ActorContext = Depends(_view),
 ) -> AppointmentRead:
     appointment = appointments_service.get_appointment(session, actor, appointment_id)
-    return AppointmentRead.model_validate(appointment)
+    return _to_appointment_read(session, actor, appointment)
 
 
 @router.put("/{appointment_id}", response_model=AppointmentRead, summary="Editar agendamento (substitui itens)")
@@ -55,7 +65,7 @@ def replace_appointment(
     actor: ActorContext = Depends(_edit),
 ) -> AppointmentRead:
     appointment = appointments_service.replace_appointment(session, actor, appointment_id, payload)
-    return AppointmentRead.model_validate(appointment)
+    return _to_appointment_read(session, actor, appointment)
 
 
 @router.patch(
@@ -71,7 +81,7 @@ def update_appointment_item(
     actor: ActorContext = Depends(_edit),
 ) -> AppointmentRead:
     appointment = appointments_service.update_appointment_item(session, actor, appointment_id, item_id, payload)
-    return AppointmentRead.model_validate(appointment)
+    return _to_appointment_read(session, actor, appointment)
 
 
 @router.post(
@@ -87,7 +97,7 @@ def add_appointment_item(
     actor: ActorContext = Depends(_edit),
 ) -> AppointmentRead:
     appointment = appointments_service.add_appointment_item(session, actor, appointment_id, payload)
-    return AppointmentRead.model_validate(appointment)
+    return _to_appointment_read(session, actor, appointment)
 
 
 @router.get(
@@ -103,9 +113,15 @@ def get_related_appointments(
     appointment = appointments_service.get_appointment(session, actor, appointment_id)
     related = appointments_service.get_related_appointments(session, actor, appointment_id)
     client = client_repo.get(session, actor.organization_id, appointment.client_id)
+    client_name = client.name if client is not None else "Cliente"
     return AppointmentRelatedRead(
-        client_name=client.name if client is not None else "Cliente",
-        related=[AppointmentRead.model_validate(a) for a in related],
+        client_name=client_name,
+        # Mesma cliente em todos os itens, por definição desta rota
+        # ("mesma cliente, mesmo dia") — reaproveita o `client` já
+        # buscado acima, nunca uma query por item relacionado.
+        related=[
+            AppointmentRead.model_validate(a).model_copy(update={"client_name": client_name}) for a in related
+        ],
     )
 
 
@@ -123,7 +139,7 @@ def update_appointment_notes(
     appointment = appointments_service.update_notes(
         session, actor, appointment_id, payload.notes, payload.expected_notes_version
     )
-    return AppointmentRead.model_validate(appointment)
+    return _to_appointment_read(session, actor, appointment)
 
 
 @router.patch(
@@ -138,7 +154,7 @@ def update_status(
     appointment = appointments_service.update_status(
         session, actor, appointment_id, payload.status, scope=payload.scope
     )
-    return AppointmentRead.model_validate(appointment)
+    return _to_appointment_read(session, actor, appointment)
 
 
 @router.patch(
@@ -154,7 +170,7 @@ def set_appointment_custom_status(
     appointment = appointments_service.set_custom_status(
         session, actor, appointment_id, payload.custom_status_id
     )
-    return AppointmentRead.model_validate(appointment)
+    return _to_appointment_read(session, actor, appointment)
 
 
 @router.post("/{appointment_id}/cancel", response_model=AppointmentRead, summary="Cancelar agendamento")
@@ -164,4 +180,4 @@ def cancel_appointment(
     actor: ActorContext = Depends(_cancel),
 ) -> AppointmentRead:
     appointment = appointments_service.cancel_appointment(session, actor, appointment_id)
-    return AppointmentRead.model_validate(appointment)
+    return _to_appointment_read(session, actor, appointment)

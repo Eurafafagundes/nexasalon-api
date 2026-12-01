@@ -151,12 +151,20 @@ def get_client_profile(
         visits_count=profile.visits_count,
         total_spent=profile.total_spent if profile.can_view_finance else None,
         last_visit_at=profile.last_visit_at,
-        next_appointment=AppointmentRead.model_validate(profile.next_appointment)
+        # Mesma cliente do perfil, por definição — reaproveita
+        # `profile.client.name`, nunca uma query extra (ver rodada
+        # "Nome da cliente na Agenda").
+        next_appointment=AppointmentRead.model_validate(profile.next_appointment).model_copy(
+            update={"client_name": profile.client.name}
+        )
         if profile.next_appointment
         else None,
         no_show_count=profile.no_show_count,
         cancelled_count=profile.cancelled_count,
-        timeline=[AppointmentRead.model_validate(a) for a in profile.timeline],
+        timeline=[
+            AppointmentRead.model_validate(a).model_copy(update={"client_name": profile.client.name})
+            for a in profile.timeline
+        ],
         orders=[ClientOrderSummary.from_order(o, can_view_finance=profile.can_view_finance) for o in profile.orders],
         can_view_finance=profile.can_view_finance,
         can_view_orders=profile.can_view_orders,
