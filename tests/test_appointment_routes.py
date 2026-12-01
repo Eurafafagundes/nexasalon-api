@@ -287,6 +287,10 @@ def test_agenda_client_name_isolamento_entre_organizacoes_via_http(client_as, or
     nunca atravessa organizações: a Org B, com seu próprio cliente de
     nome diferente, não vê o nome do cliente da Org A em `GET /agenda`
     nem em `GET /appointments/{id}` — e vice-versa."""
+    # `client_as(a)` e `client_as(b)` substituem o MESMO override no app
+    # compartilhado (ver docstring da fixture em conftest.py) — por isso
+    # cada org completa sua própria sequência (setup + agendamento + GET
+    # /agenda) antes de trocar pra outra, nunca intercalado.
     c_a = client_as(org_a_actor)
     branch_a, professional_a, service_a, _ = _setup_agenda(c_a)
     client_a = c_a.post("/api/v1/clients", json={"name": "Cliente da Org A"}).json()
@@ -300,6 +304,11 @@ def test_agenda_client_name_isolamento_entre_organizacoes_via_http(client_as, or
     assert resp_a.status_code == 201, resp_a.text
     appointment_a_id = resp_a.json()["id"]
 
+    agenda_a = c_a.get("/api/v1/agenda", params={"date": _START[:10], "branch_id": branch_a["id"]})
+    assert agenda_a.status_code == 200, agenda_a.text
+    names_a = {item["client_name"] for item in agenda_a.json()}
+    assert names_a == {"Cliente da Org A"}
+
     c_b = client_as(org_b_actor)
     branch_b, professional_b, service_b, _ = _setup_agenda(c_b)
     client_b = c_b.post("/api/v1/clients", json={"name": "Cliente da Org B"}).json()
@@ -312,11 +321,6 @@ def test_agenda_client_name_isolamento_entre_organizacoes_via_http(client_as, or
     )
     assert resp_b.status_code == 201, resp_b.text
 
-    agenda_a = c_a.get("/api/v1/agenda", params={"date": _START[:10], "branch_id": branch_a["id"]})
-    assert agenda_a.status_code == 200, agenda_a.text
-    names_a = {item["client_name"] for item in agenda_a.json()}
-    assert names_a == {"Cliente da Org A"}
-
     agenda_b = c_b.get("/api/v1/agenda", params={"date": _START[:10], "branch_id": branch_b["id"]})
     assert agenda_b.status_code == 200, agenda_b.text
     names_b = {item["client_name"] for item in agenda_b.json()}
@@ -325,7 +329,8 @@ def test_agenda_client_name_isolamento_entre_organizacoes_via_http(client_as, or
     # `GET /appointments/{id}` já era isolado por organização (404 pra
     # outra org, ver test_isolamento_entre_organizacoes_via_http) — aqui
     # confirma especificamente que isso vale também pro agendamento cujo
-    # `client_name` acabou de ser resolvido.
+    # `client_name` acabou de ser resolvido. Override ainda é org_b (não
+    # houve troca desde `c_b` acima).
     cross_org_resp = c_b.get(f"/api/v1/appointments/{appointment_a_id}")
     assert cross_org_resp.status_code == 404
 
