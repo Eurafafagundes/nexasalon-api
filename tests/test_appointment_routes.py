@@ -279,6 +279,57 @@ def test_view_own_ve_o_nome_real_da_cliente_sem_nenhum_dado_de_contato(client_as
     assert not any(key in agenda_items[0] for key in ("phone", "whatsapp", "email", "cpf", "address_line"))
 
 
+def test_agenda_client_name_isolamento_entre_organizacoes_via_http(client_as, org_a_actor, org_b_actor):
+    """Rodada "Nome da cliente na Agenda" — autorização explícita da
+    publicação exigiu confirmar por teste automatizado (não só leitura
+    de código) que a resolução em lote de `client_name`
+    (`client_repo.list_by_ids`, sempre filtrado por `organization_id`)
+    nunca atravessa organizações: a Org B, com seu próprio cliente de
+    nome diferente, não vê o nome do cliente da Org A em `GET /agenda`
+    nem em `GET /appointments/{id}` — e vice-versa."""
+    c_a = client_as(org_a_actor)
+    branch_a, professional_a, service_a, _ = _setup_agenda(c_a)
+    client_a = c_a.post("/api/v1/clients", json={"name": "Cliente da Org A"}).json()
+    resp_a = c_a.post(
+        "/api/v1/appointments",
+        json={
+            "branch_id": branch_a["id"], "client_id": client_a["id"],
+            "items": [{"professional_id": professional_a["id"], "service_id": service_a["id"], "start_at": _START}],
+        },
+    )
+    assert resp_a.status_code == 201, resp_a.text
+    appointment_a_id = resp_a.json()["id"]
+
+    c_b = client_as(org_b_actor)
+    branch_b, professional_b, service_b, _ = _setup_agenda(c_b)
+    client_b = c_b.post("/api/v1/clients", json={"name": "Cliente da Org B"}).json()
+    resp_b = c_b.post(
+        "/api/v1/appointments",
+        json={
+            "branch_id": branch_b["id"], "client_id": client_b["id"],
+            "items": [{"professional_id": professional_b["id"], "service_id": service_b["id"], "start_at": _START}],
+        },
+    )
+    assert resp_b.status_code == 201, resp_b.text
+
+    agenda_a = c_a.get("/api/v1/agenda", params={"date": _START[:10], "branch_id": branch_a["id"]})
+    assert agenda_a.status_code == 200, agenda_a.text
+    names_a = {item["client_name"] for item in agenda_a.json()}
+    assert names_a == {"Cliente da Org A"}
+
+    agenda_b = c_b.get("/api/v1/agenda", params={"date": _START[:10], "branch_id": branch_b["id"]})
+    assert agenda_b.status_code == 200, agenda_b.text
+    names_b = {item["client_name"] for item in agenda_b.json()}
+    assert names_b == {"Cliente da Org B"}
+
+    # `GET /appointments/{id}` já era isolado por organização (404 pra
+    # outra org, ver test_isolamento_entre_organizacoes_via_http) — aqui
+    # confirma especificamente que isso vale também pro agendamento cujo
+    # `client_name` acabou de ser resolvido.
+    cross_org_resp = c_b.get(f"/api/v1/appointments/{appointment_a_id}")
+    assert cross_org_resp.status_code == 404
+
+
 def test_force_overlap_sem_permissao_via_http_gera_403(client_as, org_a_actor):
     c = client_as(org_a_actor)
     branch, professional, service, client = _setup_agenda(c)

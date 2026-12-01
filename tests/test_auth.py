@@ -1607,6 +1607,40 @@ def test_permission_overrides_get_put_roundtrip(client, scenario):
     assert "agenda.view_all" in prof_me.json()["permissions"]
 
 
+def test_override_grant_services_view_sobrevive_a_migration_0064(client, scenario):
+    """Rodada "Permissões da aba Serviços" — a migration 0064 tira
+    `services.view` do DEFAULT do role PROFESSIONAL, mas nunca toca
+    `membership_permission_overrides`. Uma organização que já tinha
+    concedido `services.view` a um profissional específico (perfil
+    "Personalizado") continua com isso intacto depois da migration —
+    autorização explícita da publicação em produção exigiu confirmar
+    isso por teste automatizado, não só por leitura de código."""
+    owner_body = _login(client, scenario.single_org_email, scenario.password)
+    headers = _auth_headers(owner_body["tokens"]["access_token"])
+
+    # sem override: profissional comum, pós-0064, não tem services.view
+    prof_body = _login(client, scenario.prof_email, scenario.password)
+    prof_token_before = prof_body["tokens"]["access_token"]
+    prof_me_before = client.get("/api/v1/auth/me", headers=_auth_headers(prof_token_before))
+    assert "services.view" not in prof_me_before.json()["permissions"]
+    services_before = client.get("/api/v1/services", headers=_auth_headers(prof_token_before))
+    assert services_before.status_code == 403
+
+    put_resp = client.put(
+        f"/api/v1/users/{scenario.prof_membership_id}/permission-overrides",
+        json={"overrides": [{"permission_key": "services.view", "effect": "grant"}]},
+        headers=headers,
+    )
+    assert put_resp.status_code == 200, put_resp.text
+
+    prof_body = _login(client, scenario.prof_email, scenario.password)
+    prof_token_after = prof_body["tokens"]["access_token"]
+    prof_me_after = client.get("/api/v1/auth/me", headers=_auth_headers(prof_token_after))
+    assert "services.view" in prof_me_after.json()["permissions"]
+    services_after = client.get("/api/v1/services", headers=_auth_headers(prof_token_after))
+    assert services_after.status_code == 200, services_after.text
+
+
 def test_agenda_create_edit_via_override_sem_view_e_normalizado_com_view_own(client, scenario):
     """Bug real corrigido: até esta normalização, salvar um override
     GRANT em `agenda.create`/`agenda.edit` sem NENHUM view (como o

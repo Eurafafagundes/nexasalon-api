@@ -135,6 +135,21 @@ jobs:
       # existente (nenhum assertion de schema completo, mas testes de
       # fluxo completo são sensíveis a campos novos inesperados em alguns
       # casos).
+      - name: "Permissões personalizadas + isolamento multi-tenant (autorização de publicação)"
+        run: |
+          set +e
+          pytest tests/test_auth.py::test_override_grant_services_view_sobrevive_a_migration_0064 \
+                 tests/test_appointment_routes.py::test_agenda_client_name_isolamento_entre_organizacoes_via_http \
+                 -v > pytest_producao.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_producao.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Lista completa de falhas - permissoes personalizadas e isolamento::$summary"
+            encoded=$(tail -n 150 pytest_producao.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=pytest permissoes/isolamento falhou (exit $code) - ultimas 150 linhas::$encoded"
+          fi
+          exit $code
+
       - name: Regressão — Agenda e Agendamentos completos
         run: |
           set +e
