@@ -25,7 +25,71 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      # Nenhuma credencial/dado de produção entra aqui: pgserver sobe um
+      # Postgres ISOLADO e TEMPORÁRIO, próprio deste step (nunca aponta pro
+      # Neon) — valida o ciclo completo upgrade/downgrade/re-upgrade da
+      # 0064 isoladamente, sem depender do estado que `conftest.py` deixa
+      # pros testes de pytest.
+      - name: "Migration 0064 — round-trip (upgrade / downgrade / re-upgrade)"
+        run: |
+          set +e
+          python - <<'PY' > migration_roundtrip.log 2>&1
+          import os, subprocess, sys
+          import pgserver
+          import psycopg
+
+          PGDATA = ".pgdata_migration_check"
+          srv = pgserver.get_server(PGDATA)
+          srv.psql("CREATE DATABASE nexasalon_migration_check;")
+          url = f"postgresql+psycopg://postgres:@/nexasalon_migration_check?host={PGDATA}"
+          env = os.environ.copy()
+          env["NEXASALON_DATABASE_URL"] = url
+
+          def run_alembic(*args):
+              r = subprocess.run(["alembic", *args], env=env, capture_output=True, text=True)
+              print(r.stdout)
+              print(r.stderr)
+              if r.returncode != 0:
+                  sys.exit(1)
+
+          def professional_perms():
+              with psycopg.connect(host=PGDATA, dbname="nexasalon_migration_check", user="postgres") as conn:
+                  with conn.cursor() as cur:
+                      cur.execute(
+                          "SELECT rp.permission_key FROM role_permissions rp "
+                          "JOIN roles r ON r.id = rp.role_id "
+                          "WHERE r.name = 'PROFESSIONAL' AND r.organization_id IS NULL "
+                          "AND rp.permission_key IN ('services.view', 'services.lookup')"
+                      )
+                      return {row[0] for row in cur.fetchall()}
+
+          run_alembic("upgrade", "heads")
+          after_upgrade = professional_perms()
+          assert after_upgrade == {"services.lookup"}, f"pos-upgrade: esperado so services.lookup, achou {after_upgrade}"
+          print("upgrade OK:", after_upgrade)
+
+          run_alembic("downgrade", "-1")
+          after_downgrade = professional_perms()
+          assert after_downgrade == {"services.view"}, (
+              f"pos-downgrade: esperado so services.view (estado do backend atualmente "
+              f"publicado, pre-0064), achou {after_downgrade}"
+          )
+          print("downgrade OK (compatível com o backend publicado):", after_downgrade)
+
+          run_alembic("upgrade", "heads")
+          after_reupgrade = professional_perms()
+          assert after_reupgrade == {"services.lookup"}, f"pos-re-upgrade: esperado so services.lookup, achou {after_reupgrade}"
+          print("re-upgrade OK:", after_reupgrade)
+
+          print("OK: round-trip da migration 0064 validado por completo.")
+          PY
+          code=$?
+          cat migration_roundtrip.log
+          if [ "$code" -ne 0 ]; then
+            encoded=$(tail -n 100 migration_roundtrip.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Migration 0064 round-trip falhou (exit $code)::$encoded"
+          fi
+          exit $code
+
       # Postgres ISOLADO e TEMPORÁRIO (processo embutido, apagado ao fim
       # do job), com um papel de banco criado do zero — nunca aponta pro
       # Neon. `tests/conftest.py` aplica "heads" (0064 inclusa) antes de
