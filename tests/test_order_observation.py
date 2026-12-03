@@ -261,7 +261,13 @@ def test_alternar_so_visible_on_receipt_sem_mudar_o_texto_ainda_incrementa_a_ver
     )
     assert toggled.observation == "Pele sensível"
     assert toggled.observation_visible_on_receipt is True
-    assert toggled.observation_version == first.observation_version + 1
+    # Literal, nunca `first.observation_version + 1`: `first` e `toggled`
+    # são o MESMO objeto ORM (identity map da sessão) — por essa mesma
+    # mutação em lugar, `first.observation_version` já reflete o valor
+    # pós-`toggled` no momento desta asserção (mesmo padrão já usado
+    # pelos outros testes deste arquivo, ex.:
+    # `test_edicao_com_versao_atualizada_e_aceita`).
+    assert toggled.observation_version == 2
 
     # Desmarcar (true -> false) é o mesmo caminho, só invertido.
     untoggled = orders.update_observation(
@@ -273,7 +279,7 @@ def test_alternar_so_visible_on_receipt_sem_mudar_o_texto_ainda_incrementa_a_ver
         ),
     )
     assert untoggled.observation_visible_on_receipt is False
-    assert untoggled.observation_version == toggled.observation_version + 1
+    assert untoggled.observation_version == 3
 
 
 def test_central_de_observacoes_preserva_visible_on_receipt_ao_editar_so_o_texto(org_session):
@@ -308,7 +314,8 @@ def test_observacao_longa_no_limite_maximo_e_preservada_sem_truncar(org_session)
     session, org_id = org_session
     actor = _actor(session, org_id)
     order, _branch = _open_order(session, org_id, actor)
-    long_text = ("Retoque de coloração a cada 30 dias. " * 100).strip()[:4000]
+    base = "Retoque de coloração a cada 30 dias. "
+    long_text = (base * (4000 // len(base) + 2))[:4000]
     assert len(long_text) == 4000
 
     updated = orders.update_observation(

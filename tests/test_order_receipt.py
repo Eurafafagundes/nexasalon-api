@@ -323,7 +323,8 @@ def test_comprovante_preserva_texto_longo_no_limite_maximo(client_as, org_a_acto
     appt, branch, _service, _client = _setup_finished_appointment(c)
     register = c.post("/api/v1/cash-registers", json={"branch_id": branch["id"], "initial_amount": "0"}).json()
     order = c.post("/api/v1/orders", json={"appointment_id": appt["id"]}).json()
-    long_text = ("Retoque de coloração a cada 30 dias. " * 100).strip()[:4000]
+    base = "Retoque de coloração a cada 30 dias. "
+    long_text = (base * (4000 // len(base) + 2))[:4000]
 
     patched = c.patch(
         f"/api/v1/orders/{order['id']}/observation",
