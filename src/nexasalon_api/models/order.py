@@ -164,6 +164,14 @@ class Order(Base, UUIDPKMixin, TimestampMixin):
     # 1 a cada edição bem-sucedida; nunca usado pra nada além disso
     # (não é histórico, não é ordenação de exibição).
     observation_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    # Comprovante de Atendimento (rodada "Observação no comprovante") —
+    # a observação acima é uma nota operacional de uso livre, sem
+    # distinção entre "interna" e "para a cliente"; por padrão NUNCA
+    # aparece no comprovante (`schemas/order.py::OrderReceiptRead.build`)
+    # até a equipe marcar esta flag explicitamente. Default `false`
+    # garante que nenhuma observação já escrita passa a ser exposta
+    # retroativamente só por existir a coluna nova.
+    observation_visible_on_receipt: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
 
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order", cascade="all, delete-orphan", order_by="OrderItem.created_at"

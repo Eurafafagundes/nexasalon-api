@@ -466,7 +466,15 @@ def update_observation(
     AMBAS de uma observação nunca editada (`version=0`) — a primeira
     grava e vira `version=1`; a segunda, ainda com `expected=0`, recusa
     com 409 em vez de sobrescrever silenciosamente (um timestamp `NULL`
-    inicial não distinguia essas duas situações)."""
+    inicial não distinguia essas duas situações).
+
+    `visible_on_receipt` (migration 0065) é persistido junto do texto,
+    sob a MESMA versão — o atalho "nada mudou" abaixo precisa comparar
+    os dois campos, nunca só o texto, senão alternar apenas a
+    visibilidade (sem editar o texto) seria descartado em silêncio.
+    `data.visible_on_receipt is None` significa "não alterar" (ver
+    docstring de `OrderObservationUpdate`) — preserva o valor atual em
+    banco, nunca reseta pra `false` por omissão."""
     organization_id = actor.organization_id
     order = _get_order_for_update_or_404(session, organization_id, order_id)
 
@@ -474,19 +482,22 @@ def update_observation(
         raise ConflictError("Esta observação foi alterada por outra pessoa. Atualize os dados antes de salvar novamente.")
 
     old_observation = order.observation
+    old_visible_on_receipt = order.observation_visible_on_receipt
     # String vazia (ou só espaços) vira `None` — "Nenhuma observação
     # registrada" precisa de um estado limpo, não uma string vazia
     # persistida (mesmo raciocínio de nunca inventar dado — aqui o
     # inverso: nunca fingir que existe observação quando o usuário só
     # apagou o texto).
     new_observation = data.observation.strip() or None
-    if new_observation == old_observation:
+    new_visible_on_receipt = old_visible_on_receipt if data.visible_on_receipt is None else data.visible_on_receipt
+    if new_observation == old_observation and new_visible_on_receipt == old_visible_on_receipt:
         return _reload(session, organization_id, order_id)
 
     actor_user = user_repo.get(session, actor.user_id)
     now = datetime.now(timezone.utc)
 
     order.observation = new_observation
+    order.observation_visible_on_receipt = new_visible_on_receipt
     order.observation_updated_at = now
     order.observation_updated_by = actor.user_id
     order.observation_updated_by_name = actor_user.name if actor_user is not None else None
@@ -501,8 +512,12 @@ def update_observation(
         entity_type="order",
         entity_id=order.id,
         action=AuditAction.UPDATE,
-        old_values={"observation": old_observation},
-        new_values={"observation": new_observation, "change_type": "observation_edit"},
+        old_values={"observation": old_observation, "observation_visible_on_receipt": old_visible_on_receipt},
+        new_values={
+            "observation": new_observation,
+            "observation_visible_on_receipt": new_visible_on_receipt,
+            "change_type": "observation_edit",
+        },
     )
     return _reload(session, organization_id, order_id)
 

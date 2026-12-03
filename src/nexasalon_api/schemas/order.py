@@ -45,10 +45,22 @@ class OrderObservationUpdate(BaseModel):
     item 2) — `0` é um valor real e comparável desde o início. O
     service recusa com 409 se não bater com o valor atual em banco, e
     incrementa em 1 a cada edição bem-sucedida (ver docstring da
-    migration 0039)."""
+    migration 0039).
+
+    `visible_on_receipt` (rodada "Observação no comprovante", migration
+    0065) controla se ESTA observação aparece no Comprovante de
+    Atendimento (`OrderReceiptRead.build()`). `None` (default) significa
+    "não alterar" — preserva o valor atual em banco, nunca reseta pra
+    `false` só porque quem chamou este endpoint não conhece esse campo
+    (ex.: `components/clientes/observation-card.tsx`, editor simplificado
+    da Central de Observações, que edita o texto sem ter a UI do
+    checkbox). Só o editor completo (`OrderObservationEditor`) manda
+    `true`/`false` explícito, sempre refletindo o estado atual do
+    checkbox."""
 
     observation: str = Field(max_length=4000)
     expected_observation_version: int = Field(ge=0)
+    visible_on_receipt: bool | None = None
 
 
 class OrderCancel(BaseModel):
@@ -427,6 +439,9 @@ class OrderRead(BaseModel):
     observation_updated_by: uuid.UUID | None
     observation_updated_by_name: str | None
     observation_version: int
+    # Rodada "Observação no comprovante" (migration 0065) — controla se
+    # `observation` aparece em `OrderReceiptRead`. Default `false`.
+    observation_visible_on_receipt: bool
     created_at: datetime
     updated_at: datetime
     closed_at: datetime | None
@@ -470,6 +485,7 @@ class OrderRead(BaseModel):
             observation_updated_by=order.observation_updated_by,
             observation_updated_by_name=order.observation_updated_by_name,
             observation_version=order.observation_version,
+            observation_visible_on_receipt=order.observation_visible_on_receipt,
             created_at=order.created_at,
             updated_at=order.updated_at,
             closed_at=order.closed_at,
@@ -513,6 +529,7 @@ class ClientOrderSummary(BaseModel):
     observation_updated_at: datetime | None
     observation_updated_by_name: str | None
     observation_version: int
+    observation_visible_on_receipt: bool
     created_at: datetime
     closed_at: datetime | None
 
@@ -546,6 +563,7 @@ class ClientOrderSummary(BaseModel):
             observation_updated_at=order.observation_updated_at,
             observation_updated_by_name=order.observation_updated_by_name,
             observation_version=order.observation_version,
+            observation_visible_on_receipt=order.observation_visible_on_receipt,
             created_at=order.created_at,
             closed_at=order.closed_at,
         )
@@ -633,7 +651,15 @@ class ReceiptPayment(BaseModel):
 
 class OrderReceiptRead(BaseModel):
     """Ver docstring da seção acima — construído 100% de snapshots já
-    persistidos, nunca do catálogo vivo."""
+    persistidos, nunca do catálogo vivo.
+
+    `observation` (rodada "Observação no comprovante", migration 0065)
+    só vem preenchida quando a equipe marcou explicitamente
+    `Order.observation_visible_on_receipt=true` E a observação não está
+    vazia — nunca por padrão. Continua valendo o raciocínio original
+    desta seção: observações internas do CADASTRO DA CLIENTE (`notes`)
+    nunca entram aqui, sob nenhuma condição; isto é só sobre a
+    observação da COMANDA."""
 
     model_config = ConfigDict(from_attributes=False)
 
@@ -642,6 +668,7 @@ class OrderReceiptRead(BaseModel):
     client: ReceiptClient
     establishment: ReceiptEstablishment
     items: list[ReceiptItem]
+    observation: str | None
     payments: list[ReceiptPayment]
     subtotal: Decimal
     total: Decimal
@@ -709,6 +736,7 @@ class OrderReceiptRead(BaseModel):
                 complement=organization.complement,
             ),
             items=items,
+            observation=order.observation if order.observation_visible_on_receipt and order.observation else None,
             payments=[
                 ReceiptPayment(
                     method=p.method, card_brand=p.card_brand, installments=p.installments, amount=p.amount

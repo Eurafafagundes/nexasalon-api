@@ -230,6 +230,95 @@ def test_edicao_com_versao_atualizada_e_aceita(org_session):
     assert updated.observation_version == 2
 
 
+def test_nova_comanda_nasce_com_visible_on_receipt_falso(org_session):
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    order, _branch = _open_order(session, org_id, actor)
+    assert order.observation_visible_on_receipt is False
+
+
+def test_alternar_so_visible_on_receipt_sem_mudar_o_texto_ainda_incrementa_a_versao(org_session):
+    """Rodada "Observação no comprovante" (migration 0065) — o atalho
+    "nada mudou" de `update_observation` precisa comparar os DOIS
+    campos. Sem esse ajuste, marcar/desmarcar só a visibilidade (mesmo
+    texto) seria descartado em silêncio."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    order, _branch = _open_order(session, org_id, actor)
+    first = orders.update_observation(
+        session, actor, order.id,
+        OrderObservationUpdate(observation="Pele sensível", expected_observation_version=0, visible_on_receipt=False),
+    )
+    assert first.observation_visible_on_receipt is False
+
+    toggled = orders.update_observation(
+        session, actor, order.id,
+        OrderObservationUpdate(
+            observation="Pele sensível",  # texto IDÊNTICO
+            expected_observation_version=first.observation_version,
+            visible_on_receipt=True,
+        ),
+    )
+    assert toggled.observation == "Pele sensível"
+    assert toggled.observation_visible_on_receipt is True
+    assert toggled.observation_version == first.observation_version + 1
+
+    # Desmarcar (true -> false) é o mesmo caminho, só invertido.
+    untoggled = orders.update_observation(
+        session, actor, order.id,
+        OrderObservationUpdate(
+            observation="Pele sensível",
+            expected_observation_version=toggled.observation_version,
+            visible_on_receipt=False,
+        ),
+    )
+    assert untoggled.observation_visible_on_receipt is False
+    assert untoggled.observation_version == toggled.observation_version + 1
+
+
+def test_central_de_observacoes_preserva_visible_on_receipt_ao_editar_so_o_texto(org_session):
+    """`visible_on_receipt=None` (default de `OrderObservationUpdate`) é
+    o caminho usado pelo editor simplificado da Central de Observações
+    (`components/clientes/observation-card.tsx` no frontend, que não
+    tem a UI do checkbox) — precisa preservar o valor atual em banco,
+    nunca resetar silenciosamente uma visibilidade já marcada só porque
+    quem editou o texto não conhece esse campo."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    order, _branch = _open_order(session, org_id, actor)
+    marked = orders.update_observation(
+        session, actor, order.id,
+        OrderObservationUpdate(observation="Alergia a queratina", expected_observation_version=0, visible_on_receipt=True),
+    )
+    assert marked.observation_visible_on_receipt is True
+
+    edited_sem_checkbox = orders.update_observation(
+        session, actor, order.id,
+        OrderObservationUpdate(
+            observation="Alergia a queratina — confirmado na visita seguinte",
+            expected_observation_version=marked.observation_version,
+            # visible_on_receipt omitido = None = "não alterar"
+        ),
+    )
+    assert edited_sem_checkbox.observation == "Alergia a queratina — confirmado na visita seguinte"
+    assert edited_sem_checkbox.observation_visible_on_receipt is True  # preservado, não resetou
+
+
+def test_observacao_longa_no_limite_maximo_e_preservada_sem_truncar(org_session):
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    order, _branch = _open_order(session, org_id, actor)
+    long_text = ("Retoque de coloração a cada 30 dias. " * 100).strip()[:4000]
+    assert len(long_text) == 4000
+
+    updated = orders.update_observation(
+        session, actor, order.id,
+        OrderObservationUpdate(observation=long_text, expected_observation_version=0, visible_on_receipt=True),
+    )
+    assert updated.observation == long_text
+    assert len(updated.observation) == 4000
+
+
 def test_comanda_inexistente_404(org_session):
     session, org_id = org_session
     actor = _actor(session, org_id)

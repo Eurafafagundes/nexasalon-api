@@ -225,6 +225,139 @@ def test_comprovante_nunca_contem_observacoes_internas_do_cliente(client_as, org
     assert "amônia" not in resp.text
 
 
+def test_comprovante_nunca_inclui_observacao_da_comanda_por_padrao(client_as, org_a_actor):
+    """Rodada "Observação no comprovante" (migration 0065) — mesmo com
+    texto preenchido, a observação da comanda só aparece no comprovante
+    quando `observation_visible_on_receipt` foi marcado explicitamente.
+    Este é o teste de regressão central do pedido: nenhuma observação
+    já escrita hoje passa a ser exposta sem ação explícita da equipe."""
+    c = client_as(org_a_actor)
+    appt, branch, _service, _client = _setup_finished_appointment(c)
+    register = c.post("/api/v1/cash-registers", json={"branch_id": branch["id"], "initial_amount": "0"}).json()
+    order = c.post("/api/v1/orders", json={"appointment_id": appt["id"]}).json()
+
+    patched = c.patch(
+        f"/api/v1/orders/{order['id']}/observation",
+        json={
+            "observation": "Negociação de desconto combinada por telefone — NÃO repetir pra outros clientes.",
+            "expected_observation_version": 0,
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["observation_visible_on_receipt"] is False
+
+    c.post(
+        f"/api/v1/orders/{order['id']}/close",
+        json={"payments": [{"method": "pix", "amount": "310.00", "cash_register_id": register["id"]}]},
+    )
+
+    receipt = c.get(f"/api/v1/orders/{order['id']}/receipt")
+    assert receipt.status_code == 200
+    assert receipt.json()["observation"] is None
+    assert "Negociação" not in receipt.text
+
+
+def test_comprovante_inclui_observacao_quando_marcada_visivel_explicitamente(client_as, org_a_actor):
+    c = client_as(org_a_actor)
+    appt, branch, _service, _client = _setup_finished_appointment(c)
+    register = c.post("/api/v1/cash-registers", json={"branch_id": branch["id"], "initial_amount": "0"}).json()
+    order = c.post("/api/v1/orders", json={"appointment_id": appt["id"]}).json()
+
+    multiline = "Obrigada pela confiança!\nVolte sempre — próximo retoque em 30 dias."
+    patched = c.patch(
+        f"/api/v1/orders/{order['id']}/observation",
+        json={"observation": multiline, "expected_observation_version": 0, "visible_on_receipt": True},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["observation_visible_on_receipt"] is True
+
+    c.post(
+        f"/api/v1/orders/{order['id']}/close",
+        json={"payments": [{"method": "pix", "amount": "310.00", "cash_register_id": register["id"]}]},
+    )
+
+    receipt = c.get(f"/api/v1/orders/{order['id']}/receipt")
+    assert receipt.status_code == 200
+    # Preservado literalmente — mesma quebra de linha, sem transformação.
+    assert receipt.json()["observation"] == multiline
+
+
+def test_comprovante_desmarcar_a_visibilidade_volta_a_ocultar_a_observacao(client_as, org_a_actor):
+    """Marcar e depois desmarcar o checkbox — o comprovante reflete o
+    estado MAIS RECENTE, nunca um valor cacheado da primeira marcação."""
+    c = client_as(org_a_actor)
+    appt, branch, _service, _client = _setup_finished_appointment(c)
+    register = c.post("/api/v1/cash-registers", json={"branch_id": branch["id"], "initial_amount": "0"}).json()
+    order = c.post("/api/v1/orders", json={"appointment_id": appt["id"]}).json()
+
+    marked = c.patch(
+        f"/api/v1/orders/{order['id']}/observation",
+        json={"observation": "Pediu desconto", "expected_observation_version": 0, "visible_on_receipt": True},
+    )
+    assert marked.status_code == 200, marked.text
+
+    unmarked = c.patch(
+        f"/api/v1/orders/{order['id']}/observation",
+        json={
+            "observation": "Pediu desconto",
+            "expected_observation_version": marked.json()["observation_version"],
+            "visible_on_receipt": False,
+        },
+    )
+    assert unmarked.status_code == 200, unmarked.text
+    assert unmarked.json()["observation_visible_on_receipt"] is False
+
+    c.post(
+        f"/api/v1/orders/{order['id']}/close",
+        json={"payments": [{"method": "pix", "amount": "310.00", "cash_register_id": register["id"]}]},
+    )
+
+    receipt = c.get(f"/api/v1/orders/{order['id']}/receipt")
+    assert receipt.status_code == 200
+    assert receipt.json()["observation"] is None
+    assert "Pediu desconto" not in receipt.text
+
+
+def test_comprovante_preserva_texto_longo_no_limite_maximo(client_as, org_a_actor):
+    c = client_as(org_a_actor)
+    appt, branch, _service, _client = _setup_finished_appointment(c)
+    register = c.post("/api/v1/cash-registers", json={"branch_id": branch["id"], "initial_amount": "0"}).json()
+    order = c.post("/api/v1/orders", json={"appointment_id": appt["id"]}).json()
+    long_text = ("Retoque de coloração a cada 30 dias. " * 100).strip()[:4000]
+
+    patched = c.patch(
+        f"/api/v1/orders/{order['id']}/observation",
+        json={"observation": long_text, "expected_observation_version": 0, "visible_on_receipt": True},
+    )
+    assert patched.status_code == 200, patched.text
+
+    c.post(
+        f"/api/v1/orders/{order['id']}/close",
+        json={"payments": [{"method": "pix", "amount": "310.00", "cash_register_id": register["id"]}]},
+    )
+
+    receipt = c.get(f"/api/v1/orders/{order['id']}/receipt")
+    assert receipt.status_code == 200
+    assert receipt.json()["observation"] == long_text
+    assert len(receipt.json()["observation"]) == 4000
+
+
+def test_comprovante_sem_observacao_quando_marcada_visivel_mas_vazia(client_as, org_a_actor):
+    c = client_as(org_a_actor)
+    appt, branch, _service, _client = _setup_finished_appointment(c)
+    register = c.post("/api/v1/cash-registers", json={"branch_id": branch["id"], "initial_amount": "0"}).json()
+    order = c.post("/api/v1/orders", json={"appointment_id": appt["id"]}).json()
+
+    c.post(
+        f"/api/v1/orders/{order['id']}/close",
+        json={"payments": [{"method": "pix", "amount": "310.00", "cash_register_id": register["id"]}]},
+    )
+
+    receipt = c.get(f"/api/v1/orders/{order['id']}/receipt")
+    assert receipt.status_code == 200
+    assert receipt.json()["observation"] is None
+
+
 def test_comprovante_exige_orders_view(client_as, org_a_actor):
     c = client_as(org_a_actor)
     appt, branch, _service, _client = _setup_finished_appointment(c)
