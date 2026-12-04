@@ -337,6 +337,17 @@ def refresh(raw_refresh_token: str, *, correlation_id: str | None = None) -> Ses
     token_hash = hash_opaque_token(raw_refresh_token)
     now = datetime.now(timezone.utc)
 
+    # Telemetria da corrida benigna (ver bloco "Corrida benigna" abaixo)
+    # só pode ser gravada DEPOIS do commit/close desta sessão — gravar
+    # antes faria `record_safe` (conexão NOVA, independente) tentar
+    # travar a MESMA linha de `refresh_tokens` que esta sessão ainda
+    # mantém sob `FOR UPDATE` (lock exigido pelo FK de `auth_events` até
+    # o fim da rotação) — autodeadlock: esta sessão só libera o lock no
+    # commit, mas o commit nunca chega porque a própria thread está
+    # bloqueada dentro do `record_safe`. Bug real encontrado via hang de
+    # 6h no CI (`test_refresh_reuso_dentro_da_janela_de_graca_e_corrida_benigna`).
+    benign_reuse_telemetry: dict | None = None
+
     session = SessionLocal()
     try:
         # Lock de linha: serializa chamadas concorrentes apresentando o
@@ -375,14 +386,15 @@ def refresh(raw_refresh_token: str, *, correlation_id: str | None = None) -> Ses
             # cadeia, nunca a partir do segredo já consumido. Telemetria
             # é só uma observação sobre o INPUT (token reapresentado
             # dentro da graça) — verdadeira independente do resultado da
-            # rotação abaixo, por isso já pode ser gravada aqui.
-            auth_event_repo.record_safe(
-                event_type="refresh_reuse_benign",
-                user_id=token.user_id,
-                organization_id=token.organization_id,
-                refresh_token_id=token.id,
-                correlation_id=correlation_id,
-            )
+            # rotação abaixo — mas só pode ser GRAVADA depois que esta
+            # sessão soltar o lock `FOR UPDATE` da linha (ver comentário
+            # no início da função); por isso só captura os dados aqui e
+            # grava de fato após o `finally` abaixo.
+            benign_reuse_telemetry = {
+                "user_id": token.user_id,
+                "organization_id": token.organization_id,
+                "refresh_token_id": token.id,
+            }
             token = valid_tip
 
         if token.expires_at <= now:
@@ -473,6 +485,11 @@ def refresh(raw_refresh_token: str, *, correlation_id: str | None = None) -> Ses
         raise
     finally:
         session.close()
+
+    if benign_reuse_telemetry is not None:
+        auth_event_repo.record_safe(
+            event_type="refresh_reuse_benign", correlation_id=correlation_id, **benign_reuse_telemetry
+        )
 
     auth_event_repo.record_safe(
         event_type="refresh_success",
