@@ -252,6 +252,15 @@ class Settings(BaseSettings):
     # chamável manualmente/por tarefa futura, usando este valor.
     public_page_events_retention_days: int = 90
 
+    # Rodada "logout indevido" — mesmo raciocínio/padrão de
+    # `public_page_events_retention_days` acima: telemetria de
+    # autenticação (`auth_events`) não precisa de retenção indefinida,
+    # só da janela útil pra diagnosticar um incidente recorrente. Sem
+    # scheduler automático nesta rodada (nenhuma infra de cron existe
+    # no projeto ainda) — `services/auth.py::purge_auth_events_older_than`
+    # é chamável manualmente ou por uma tarefa futura (`cli/purge_auth_events.py`).
+    auth_events_retention_days: int = 90
+
     # --- Storage de arquivos (Etapa D — logo do estabelecimento) ---
     # Nenhuma infraestrutura de storage existia no projeto antes desta
     # etapa (grep confirmado em pyproject.toml/src/). Escolha: um

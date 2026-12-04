@@ -61,9 +61,15 @@ def upgrade() -> None:
     )
     op.create_index(op.f(f"ix_{_TABLE_NAME}_event_type"), _TABLE_NAME, ["event_type"])
     op.create_index(op.f(f"ix_{_TABLE_NAME}_user_id"), _TABLE_NAME, ["user_id"])
+    # Índice pra retenção eficiente (`purge_older_than`, "DELETE ...
+    # WHERE occurred_at < cutoff") — sem ele, a purga periódica (90
+    # dias por padrão, ver `settings.auth_events_retention_days`)
+    # precisaria varrer a tabela inteira a cada execução.
+    op.create_index(op.f(f"ix_{_TABLE_NAME}_occurred_at"), _TABLE_NAME, ["occurred_at"])
 
 
 def downgrade() -> None:
+    op.drop_index(op.f(f"ix_{_TABLE_NAME}_occurred_at"), table_name=_TABLE_NAME)
     op.drop_index(op.f(f"ix_{_TABLE_NAME}_user_id"), table_name=_TABLE_NAME)
     op.drop_index(op.f(f"ix_{_TABLE_NAME}_event_type"), table_name=_TABLE_NAME)
     op.drop_table(_TABLE_NAME)

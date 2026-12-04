@@ -213,18 +213,14 @@ def login(email: str, password: str) -> LoginResult:
         or not verify_password(password, user.password_hash)
         or not user.is_active
     ):
-        # Sem RLS em `auth_events` (mesma categoria de `refresh_tokens`)
-        # — sessão nova e descartável só pra este registro, nunca
-        # reaproveita `probe` (já fechada) nem abre transação maior do
-        # que o necessário. `user_id=None` quando o e-mail nem resolve
-        # pra um usuário real — nunca inventa um id.
-        with SessionLocal() as events_session:
-            auth_event_repo.create(
-                events_session,
-                event_type="login_denied_credentials",
-                user_id=user.id if user is not None else None,
-            )
-            events_session.commit()
+        # `user_id=None` quando o e-mail nem resolve pra um usuário real
+        # — nunca inventa um id. `record_safe` nunca repropaga: uma
+        # falha ao gravar telemetria não pode impedir a mensagem de
+        # erro real de chegar até quem tentou logar.
+        auth_event_repo.record_safe(
+            event_type="login_denied_credentials",
+            user_id=user.id if user is not None else None,
+        )
         raise UnauthorizedError("E-mail ou senha inválidos.")
 
     with _session_scoped_to_user(user.id) as session:
@@ -246,14 +242,9 @@ def login(email: str, password: str) -> LoginResult:
             organization_id=chosen.organization_id,
             membership_id=chosen.membership_id,
         )
-        with SessionLocal() as events_session:
-            auth_event_repo.create(
-                events_session,
-                event_type="login_success",
-                user_id=user.id,
-                organization_id=chosen.organization_id,
-            )
-            events_session.commit()
+        auth_event_repo.record_safe(
+            event_type="login_success", user_id=user.id, organization_id=chosen.organization_id
+        )
         return LoginResult(status="session", tokens=tokens)
 
     org_selection_token = create_org_selection_token(user_id=user.id)
@@ -355,10 +346,8 @@ def refresh(raw_refresh_token: str, *, correlation_id: str | None = None) -> Ses
         # abaixo, em vez de uma corrida real).
         token = refresh_token_repo.get_by_hash_for_update(session, token_hash)
         if token is None:
-            auth_event_repo.create(
-                session, event_type="refresh_token_invalid", correlation_id=correlation_id
-            )
             session.commit()
+            auth_event_repo.record_safe(event_type="refresh_token_invalid", correlation_id=correlation_id)
             raise RefreshTokenInvalidError("Refresh token inválido.")
 
         if token.revoked_at is not None:
@@ -370,8 +359,8 @@ def refresh(raw_refresh_token: str, *, correlation_id: str | None = None) -> Ses
                 revoked_count = refresh_token_repo.revoke_chain(
                     session, token.user_id, token.session_started_at, now
                 )
-                auth_event_repo.create(
-                    session,
+                session.commit()
+                auth_event_repo.record_safe(
                     event_type="refresh_reuse_chain_revoked",
                     user_id=token.user_id,
                     organization_id=token.organization_id,
@@ -379,14 +368,15 @@ def refresh(raw_refresh_token: str, *, correlation_id: str | None = None) -> Ses
                     correlation_id=correlation_id,
                     detail=f"{revoked_count} sessao(oes) da cadeia revogada(s)",
                 )
-                session.commit()
                 raise SessionRevokedError(
                     f"Refresh token já utilizado. {revoked_count} sessão(ões) revogada(s) por segurança."
                 )
             # Corrida benigna: rotaciona a partir da ponta válida da
-            # cadeia, nunca a partir do segredo já consumido.
-            auth_event_repo.create(
-                session,
+            # cadeia, nunca a partir do segredo já consumido. Telemetria
+            # é só uma observação sobre o INPUT (token reapresentado
+            # dentro da graça) — verdadeira independente do resultado da
+            # rotação abaixo, por isso já pode ser gravada aqui.
+            auth_event_repo.record_safe(
                 event_type="refresh_reuse_benign",
                 user_id=token.user_id,
                 organization_id=token.organization_id,
@@ -396,27 +386,25 @@ def refresh(raw_refresh_token: str, *, correlation_id: str | None = None) -> Ses
             token = valid_tip
 
         if token.expires_at <= now:
-            auth_event_repo.create(
-                session,
+            session.commit()
+            auth_event_repo.record_safe(
                 event_type="refresh_denied_absolute",
                 user_id=token.user_id,
                 organization_id=token.organization_id,
                 refresh_token_id=token.id,
                 correlation_id=correlation_id,
             )
-            session.commit()
             raise SessionExpiredAbsoluteError("Sessão expirada — faça login novamente.")
 
         if now - token.last_used_at > timedelta(hours=settings.refresh_token_inactivity_hours):
-            auth_event_repo.create(
-                session,
+            session.commit()
+            auth_event_repo.record_safe(
                 event_type="refresh_denied_inactivity",
                 user_id=token.user_id,
                 organization_id=token.organization_id,
                 refresh_token_id=token.id,
                 correlation_id=correlation_id,
             )
-            session.commit()
             raise SessionExpiredInactivityError("Sessão expirada por inatividade — faça login novamente.")
 
         user_id = token.user_id
@@ -441,15 +429,14 @@ def refresh(raw_refresh_token: str, *, correlation_id: str | None = None) -> Ses
             or membership.user_id != user_id
             or membership.status != MembershipStatus.ACTIVE
         ):
-            auth_event_repo.create(
-                session,
+            session.commit()
+            auth_event_repo.record_safe(
                 event_type="membership_invalid",
                 user_id=user_id,
                 organization_id=organization_id,
                 refresh_token_id=token.id,
                 correlation_id=correlation_id,
             )
-            session.commit()
             raise MembershipInvalidError("Membership associada a este token não é mais válida.")
 
         # Captura o id ANTES do commit/close: `expire_on_commit=True` (default)
@@ -479,20 +466,21 @@ def refresh(raw_refresh_token: str, *, correlation_id: str | None = None) -> Ses
             organization_id=organization_id,
             membership_id=membership_id,
         )
-        auth_event_repo.create(
-            session,
-            event_type="refresh_success",
-            user_id=user_id,
-            organization_id=organization_id,
-            refresh_token_id=new_token.id,
-            correlation_id=correlation_id,
-        )
+        new_token_id = new_token.id
         session.commit()
     except Exception:
         session.rollback()
         raise
     finally:
         session.close()
+
+    auth_event_repo.record_safe(
+        event_type="refresh_success",
+        user_id=user_id,
+        organization_id=organization_id,
+        refresh_token_id=new_token_id,
+        correlation_id=correlation_id,
+    )
 
     return SessionTokens(
         access_token=access_token,
@@ -510,23 +498,28 @@ def logout(raw_refresh_token: str) -> None:
     now = datetime.now(timezone.utc)
 
     session = SessionLocal()
+    telemetry: dict | None = None
     try:
         token = refresh_token_repo.get_by_hash(session, token_hash)
         if token is not None and token.revoked_at is None:
             refresh_token_repo.revoke(session, token, now)
-            auth_event_repo.create(
-                session,
-                event_type="logout",
-                user_id=token.user_id,
-                organization_id=token.organization_id,
-                refresh_token_id=token.id,
-            )
+            # Captura ANTES do commit/close — `expire_on_commit=True`
+            # (default) expira os atributos do objeto; acessá-los
+            # depois do `session.close()` levantaria `DetachedInstanceError`.
+            telemetry = {
+                "user_id": token.user_id,
+                "organization_id": token.organization_id,
+                "refresh_token_id": token.id,
+            }
         session.commit()
     except Exception:
         session.rollback()
         raise
     finally:
         session.close()
+
+    if telemetry is not None:
+        auth_event_repo.record_safe(event_type="logout", **telemetry)
 
 
 def compute_effective_permissions(
@@ -677,3 +670,15 @@ def list_my_organizations(user_id: uuid.UUID) -> list[OrganizationChoice]:
     with _session_scoped_to_user(user_id) as session:
         memberships = membership_repo.list_active_for_user(session, user_id)
         return _resolve_organization_choices(session, memberships)
+
+
+def purge_auth_events_older_than(session: Session, *, retention_days: int | None = None) -> int:
+    """Retenção de telemetria — remove linhas de `auth_events` mais
+    antigas que `settings.auth_events_retention_days` (90 por padrão).
+    Mesmo padrão de `services/public_page_events.py::purge_events_older_than`.
+    Sem scheduler automático nesta rodada (nenhuma infra de cron existe
+    no projeto ainda) — chamável manualmente (`cli/purge_auth_events.py`)
+    ou por uma tarefa futura. Devolve a contagem de linhas removidas."""
+    days = retention_days if retention_days is not None else settings.auth_events_retention_days
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    return auth_event_repo.purge_older_than(session, cutoff)

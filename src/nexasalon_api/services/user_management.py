@@ -3,6 +3,7 @@ organização — quem chama já é um `ActorContext` com `users.manage`
 verificado pela rota (via `require_permission`). `organization_id` aqui
 SEMPRE vem do contexto autenticado, nunca de parâmetro de URL/body cru —
 mesma regra usada na Etapa 2C."""
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -37,6 +38,8 @@ from nexasalon_api.repositories import (
     user_repo,
 )
 from nexasalon_api.services.auth import compute_effective_permissions
+
+logger = logging.getLogger(__name__)
 
 # "Usuário Master" (rótulo de produto do role OWNER) nunca é identificado
 # por NOME de role aqui — 100% consistente com o resto do RBAC, que é
@@ -242,13 +245,29 @@ def set_membership_status(
         revoked_count = refresh_token_repo.revoke_all_for_user(
             session, membership.user_id, datetime.now(timezone.utc)
         )
-        auth_event_repo.create(
-            session,
-            event_type="membership_revoked_sessions",
-            user_id=membership.user_id,
-            organization_id=membership.organization_id,
-            detail=f"{revoked_count} sessao(oes) revogada(s) - membership {status.value}",
-        )
+        # Esta função não é dona do commit (quem chama é a rota) —
+        # `auth_event_repo.record_safe` (sessão própria) não serve
+        # aqui, porque gravaria telemetria ANTES de saber se a
+        # desativação em si vai mesmo commitar. SAVEPOINT (transação
+        # aninhada) é a ferramenta certa neste caso: uma falha ao
+        # gravar aborta só o savepoint (nunca a transação externa, que
+        # segue podendo commitar a desativação normalmente), e se a
+        # transação externa for revertida depois por outro motivo, o
+        # savepoint junto com ela — nunca fica telemetria "fantasma"
+        # de uma desativação que não aconteceu de verdade.
+        try:
+            with session.begin_nested():
+                auth_event_repo.create(
+                    session,
+                    event_type="membership_revoked_sessions",
+                    user_id=membership.user_id,
+                    organization_id=membership.organization_id,
+                    detail=f"{revoked_count} sessao(oes) revogada(s) - membership {status.value}",
+                )
+        except Exception:
+            logger.exception(
+                "Falha ao gravar auth_event membership_revoked_sessions (nao afeta a desativacao)"
+            )
 
     session.flush()
     audit_log_repo.create(

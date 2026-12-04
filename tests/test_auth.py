@@ -695,6 +695,49 @@ def test_desativar_membership_grava_evento_membership_revoked_sessions(client, s
     assert auth_event.event_type == "membership_revoked_sessions"
 
 
+def test_purge_auth_events_older_than_remove_so_os_antigos(client, scenario):
+    """Retenção (padrão 90 dias, `settings.auth_events_retention_days`)
+    — `purge_auth_events_older_than` remove só o que passou do corte,
+    nunca eventos recentes."""
+    from nexasalon_api.models.auth_event import AuthEvent
+    from nexasalon_api.services import auth as auth_service
+
+    _login(client, scenario.single_org_email, scenario.password)
+    recent_event = _last_auth_event(user_id=scenario.single_org_user_id)
+    assert recent_event is not None
+
+    session = SessionLocal()
+    try:
+        old_event = AuthEvent(
+            event_type="refresh_success", user_id=scenario.single_org_user_id, organization_id=scenario.org_a_id,
+        )
+        session.add(old_event)
+        session.flush()
+        session.execute(
+            text("UPDATE auth_events SET occurred_at = occurred_at - interval '91 days' WHERE id = :id"),
+            {"id": old_event.id},
+        )
+        session.commit()
+        old_event_id = old_event.id
+    finally:
+        session.close()
+
+    session = SessionLocal()
+    try:
+        deleted = auth_service.purge_auth_events_older_than(session)
+        session.commit()
+    finally:
+        session.close()
+
+    assert deleted >= 1
+    session = SessionLocal()
+    try:
+        assert session.get(AuthEvent, old_event_id) is None
+        assert session.get(AuthEvent, recent_event.id) is not None
+    finally:
+        session.close()
+
+
 # ---------------------------------------------------------------------
 # Logout / revogação
 # ---------------------------------------------------------------------
