@@ -78,11 +78,37 @@ def mark_rotated(
 
 
 def revoke_all_for_user(session: Session, user_id: uuid.UUID, revoked_at: datetime) -> int:
-    """Revoga TODOS os refresh tokens ativos do usuário — resposta a um
-    incidente de segurança (ex.: reuse detection: alguém apresentou um
-    refresh token já rotacionado/revogado, sinal de possível roubo)."""
+    """Revoga TODOS os refresh tokens ativos do usuário, em TODAS as
+    cadeias de sessão — reservado pra eventos que de fato justificam
+    isso (ex.: desativação de membership, `services/user_management.py`).
+
+    NUNCA usar isto como resposta a reuse detection (token já rotacionado
+    reapresentado) — isso pune todos os dispositivos/abas de um usuário
+    por um problema numa única cadeia (rodada "logout indevido",
+    incidente real em produção: 1 usuário, 20 eventos, 137 sessões
+    destruídas juntas em 7 dias). Ver `revoke_chain` pra esse caso."""
     stmt = select(RefreshToken).where(
         RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None)
+    )
+    tokens = list(session.scalars(stmt).all())
+    for token in tokens:
+        token.revoked_at = revoked_at
+    session.flush()
+    return len(tokens)
+
+
+def revoke_chain(
+    session: Session, user_id: uuid.UUID, session_started_at: datetime, revoked_at: datetime
+) -> int:
+    """Revoga só os refresh tokens ativos de UMA cadeia de sessão
+    (`session_started_at` identifica a cadeia — nunca muda entre
+    rotações, ver docstring de `models/auth.py::RefreshToken`). Resposta
+    correta a reuse detection: mata a cadeia comprometida/atrasada,
+    preserva qualquer outra sessão/dispositivo do mesmo usuário."""
+    stmt = select(RefreshToken).where(
+        RefreshToken.user_id == user_id,
+        RefreshToken.session_started_at == session_started_at,
+        RefreshToken.revoked_at.is_(None),
     )
     tokens = list(session.scalars(stmt).all())
     for token in tokens:

@@ -48,7 +48,7 @@ from nexasalon_api.api.deps import (
 )
 from nexasalon_api.core.actor import ActorContext
 from nexasalon_api.core.config import settings
-from nexasalon_api.core.exceptions import UnauthorizedError
+from nexasalon_api.core.exceptions import RefreshTokenInvalidError
 from nexasalon_api.repositories import organization_repo, user_repo
 from nexasalon_api.schemas.auth import (
     AcceptInviteRequest,
@@ -150,8 +150,10 @@ def select_organization(payload: SelectOrganizationRequest, response: Response) 
 def refresh(request: Request, response: Response) -> TokenPairRead:
     raw_refresh_token = request.cookies.get(settings.refresh_cookie_name)
     if not raw_refresh_token:
-        raise UnauthorizedError("Refresh token ausente (cookie não enviado).")
-    tokens = auth_service.refresh(raw_refresh_token)
+        raise RefreshTokenInvalidError("Refresh token ausente (cookie não enviado).")
+    tokens = auth_service.refresh(
+        raw_refresh_token, correlation_id=getattr(request.state, "request_id", None)
+    )
     _set_refresh_cookie(response, tokens.refresh_token)
     return _tokens_to_schema(tokens)
 

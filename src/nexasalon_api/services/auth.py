@@ -32,7 +32,15 @@ from sqlalchemy.orm import Session
 
 from nexasalon_api.core.config import settings
 from nexasalon_api.core.db import SessionLocal
-from nexasalon_api.core.exceptions import ForbiddenError, UnauthorizedError
+from nexasalon_api.core.exceptions import (
+    ForbiddenError,
+    MembershipInvalidError,
+    RefreshTokenInvalidError,
+    SessionExpiredAbsoluteError,
+    SessionExpiredInactivityError,
+    SessionRevokedError,
+    UnauthorizedError,
+)
 from nexasalon_api.core.security import (
     InvalidTokenError,
     TokenType,
@@ -49,6 +57,7 @@ from nexasalon_api.models.enums import MembershipStatus
 from nexasalon_api.models.identity import OrganizationMembership
 from nexasalon_api.models.organization import Organization
 from nexasalon_api.repositories import (
+    auth_event_repo,
     membership_repo,
     rbac_repo,
     refresh_token_repo,
@@ -202,9 +211,20 @@ def login(email: str, password: str) -> LoginResult:
         user is None
         or user.password_hash is None
         or not verify_password(password, user.password_hash)
+        or not user.is_active
     ):
-        raise UnauthorizedError("E-mail ou senha inválidos.")
-    if not user.is_active:
+        # Sem RLS em `auth_events` (mesma categoria de `refresh_tokens`)
+        # — sessão nova e descartável só pra este registro, nunca
+        # reaproveita `probe` (já fechada) nem abre transação maior do
+        # que o necessário. `user_id=None` quando o e-mail nem resolve
+        # pra um usuário real — nunca inventa um id.
+        with SessionLocal() as events_session:
+            auth_event_repo.create(
+                events_session,
+                event_type="login_denied_credentials",
+                user_id=user.id if user is not None else None,
+            )
+            events_session.commit()
         raise UnauthorizedError("E-mail ou senha inválidos.")
 
     with _session_scoped_to_user(user.id) as session:
@@ -226,6 +246,14 @@ def login(email: str, password: str) -> LoginResult:
             organization_id=chosen.organization_id,
             membership_id=chosen.membership_id,
         )
+        with SessionLocal() as events_session:
+            auth_event_repo.create(
+                events_session,
+                event_type="login_success",
+                user_id=user.id,
+                organization_id=chosen.organization_id,
+            )
+            events_session.commit()
         return LoginResult(status="session", tokens=tokens)
 
     org_selection_token = create_org_selection_token(user_id=user.id)
@@ -285,13 +313,15 @@ def _walk_to_valid_tip(session: Session, token: RefreshToken) -> RefreshToken | 
     return None
 
 
-def refresh(raw_refresh_token: str) -> SessionTokens:
+def refresh(raw_refresh_token: str, *, correlation_id: str | None = None) -> SessionTokens:
     """Rotação com detecção de reuso: cada refresh consome (revoga) o
     token apresentado e emite um novo. Se um token JÁ revogado for
     apresentado de novo FORA da janela de graça (`refresh_token_reuse_grace_seconds`),
-    tratamos como possível vazamento/roubo e revogamos TODOS os refresh
-    tokens ativos do usuário — a próxima tentativa de refresh de
-    qualquer sessão antiga também falhará, forçando novo login.
+    tratamos como possível vazamento/roubo e revogamos a CADEIA de
+    sessão daquele token (`revoke_chain` — rodada "logout indevido":
+    revogar TODAS as cadeias do usuário, como era antes, punia todo
+    dispositivo/aba por um problema isolado numa única cadeia;
+    incidente real em produção, ver `repositories/refresh_token_repo.py`).
 
     DENTRO da janela de graça, o reuso é tratado como uma corrida
     benigna do próprio usuário/navegador (duas abas ou requisições
@@ -307,7 +337,12 @@ def refresh(raw_refresh_token: str) -> SessionTokens:
     Além do limite de uso único, a sessão agora tem um limite ABSOLUTO
     (`refresh_token_ttl_days`, contado desde `session_started_at` —
     nunca resetado por rotação) e um limite por INATIVIDADE
-    (`refresh_token_inactivity_hours`, contado desde `last_used_at`)."""
+    (`refresh_token_inactivity_hours`, contado desde `last_used_at`).
+
+    `correlation_id` (telemetria, rodada "logout indevido") é o
+    `X-Request-Id` do request — propagado pro frontend reusar nas até
+    2 tentativas de retry de UMA chamada lógica, pra correlacionar no
+    `auth_events` sem precisar inventar outro mecanismo."""
     token_hash = hash_opaque_token(raw_refresh_token)
     now = datetime.now(timezone.utc)
 
@@ -320,8 +355,11 @@ def refresh(raw_refresh_token: str) -> SessionTokens:
         # abaixo, em vez de uma corrida real).
         token = refresh_token_repo.get_by_hash_for_update(session, token_hash)
         if token is None:
+            auth_event_repo.create(
+                session, event_type="refresh_token_invalid", correlation_id=correlation_id
+            )
             session.commit()
-            raise UnauthorizedError("Refresh token inválido.")
+            raise RefreshTokenInvalidError("Refresh token inválido.")
 
         if token.revoked_at is not None:
             grace_deadline = token.revoked_at + timedelta(
@@ -329,24 +367,57 @@ def refresh(raw_refresh_token: str) -> SessionTokens:
             )
             valid_tip = _walk_to_valid_tip(session, token) if now <= grace_deadline else None
             if valid_tip is None:
-                revoked_count = refresh_token_repo.revoke_all_for_user(
-                    session, token.user_id, now
+                revoked_count = refresh_token_repo.revoke_chain(
+                    session, token.user_id, token.session_started_at, now
+                )
+                auth_event_repo.create(
+                    session,
+                    event_type="refresh_reuse_chain_revoked",
+                    user_id=token.user_id,
+                    organization_id=token.organization_id,
+                    refresh_token_id=token.id,
+                    correlation_id=correlation_id,
+                    detail=f"{revoked_count} sessao(oes) da cadeia revogada(s)",
                 )
                 session.commit()
-                raise UnauthorizedError(
+                raise SessionRevokedError(
                     f"Refresh token já utilizado. {revoked_count} sessão(ões) revogada(s) por segurança."
                 )
             # Corrida benigna: rotaciona a partir da ponta válida da
             # cadeia, nunca a partir do segredo já consumido.
+            auth_event_repo.create(
+                session,
+                event_type="refresh_reuse_benign",
+                user_id=token.user_id,
+                organization_id=token.organization_id,
+                refresh_token_id=token.id,
+                correlation_id=correlation_id,
+            )
             token = valid_tip
 
         if token.expires_at <= now:
+            auth_event_repo.create(
+                session,
+                event_type="refresh_denied_absolute",
+                user_id=token.user_id,
+                organization_id=token.organization_id,
+                refresh_token_id=token.id,
+                correlation_id=correlation_id,
+            )
             session.commit()
-            raise UnauthorizedError("Sessão expirada — faça login novamente.")
+            raise SessionExpiredAbsoluteError("Sessão expirada — faça login novamente.")
 
         if now - token.last_used_at > timedelta(hours=settings.refresh_token_inactivity_hours):
+            auth_event_repo.create(
+                session,
+                event_type="refresh_denied_inactivity",
+                user_id=token.user_id,
+                organization_id=token.organization_id,
+                refresh_token_id=token.id,
+                correlation_id=correlation_id,
+            )
             session.commit()
-            raise UnauthorizedError("Sessão expirada por inatividade — faça login novamente.")
+            raise SessionExpiredInactivityError("Sessão expirada por inatividade — faça login novamente.")
 
         user_id = token.user_id
         organization_id = token.organization_id
@@ -368,12 +439,18 @@ def refresh(raw_refresh_token: str) -> SessionTokens:
             membership is None
             or membership.organization_id != organization_id
             or membership.user_id != user_id
+            or membership.status != MembershipStatus.ACTIVE
         ):
+            auth_event_repo.create(
+                session,
+                event_type="membership_invalid",
+                user_id=user_id,
+                organization_id=organization_id,
+                refresh_token_id=token.id,
+                correlation_id=correlation_id,
+            )
             session.commit()
-            raise ForbiddenError("Membership associada a este token não é mais válida.")
-        if membership.status != MembershipStatus.ACTIVE:
-            session.commit()
-            raise ForbiddenError("Membership inativa — acesso revogado.")
+            raise MembershipInvalidError("Membership associada a este token não é mais válida.")
 
         # Captura o id ANTES do commit/close: `expire_on_commit=True` (default)
         # expira os atributos do objeto, e o objeto fica preso à sessão que
@@ -402,6 +479,14 @@ def refresh(raw_refresh_token: str) -> SessionTokens:
             organization_id=organization_id,
             membership_id=membership_id,
         )
+        auth_event_repo.create(
+            session,
+            event_type="refresh_success",
+            user_id=user_id,
+            organization_id=organization_id,
+            refresh_token_id=new_token.id,
+            correlation_id=correlation_id,
+        )
         session.commit()
     except Exception:
         session.rollback()
@@ -429,6 +514,13 @@ def logout(raw_refresh_token: str) -> None:
         token = refresh_token_repo.get_by_hash(session, token_hash)
         if token is not None and token.revoked_at is None:
             refresh_token_repo.revoke(session, token, now)
+            auth_event_repo.create(
+                session,
+                event_type="logout",
+                user_id=token.user_id,
+                organization_id=token.organization_id,
+                refresh_token_id=token.id,
+            )
         session.commit()
     except Exception:
         session.rollback()

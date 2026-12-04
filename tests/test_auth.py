@@ -23,7 +23,7 @@ import jwt
 import pytest
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
-from sqlalchemy import event, text
+from sqlalchemy import event, select, text
 
 from nexasalon_api.api.deps import _get_real_current_actor
 from nexasalon_api.core.config import settings
@@ -389,12 +389,18 @@ def test_refresh_sem_cookie(client):
     assert resp.status_code == 401
 
 
-def test_refresh_reuso_fora_da_janela_de_graca_revoga_tudo(client, scenario):
+def test_refresh_reuso_fora_da_janela_de_graca_revoga_so_a_cadeia(client, scenario):
     """Reuso de um token JÁ rotacionado, mas FORA da janela de graça
     (`refresh_token_reuse_grace_seconds`, 10s por padrão) continua
-    sendo tratado como roubo real: revoga TODA a sessão do usuário,
-    igual ao comportamento de sempre. A janela de graça (próximo teste)
-    só perdoa reuso QUASE imediato — nunca este caso."""
+    sendo tratado como possível roubo — mas, desde a rodada "logout
+    indevido", revoga só a CADEIA de sessão daquele token
+    (`revoke_chain`), não mais TODAS as sessões do usuário
+    (`revoke_all_for_user`, comportamento antigo). Incidente real de
+    produção motivou a mudança: 1 usuário, 20 eventos de revogação em
+    massa, 137 sessões destruídas juntas em 7 dias — cada dispositivo
+    saudável do mesmo usuário era punido por um problema isolado em
+    OUTRO dispositivo/cadeia. A janela de graça (próximo teste) só
+    perdoa reuso QUASE imediato — nunca este caso."""
     # refaz o login noutro client só pra capturar o refresh_token bruto
     # (setado como cookie) antes de qualquer rotação
     client2 = TestClient(app)
@@ -405,19 +411,70 @@ def test_refresh_reuso_fora_da_janela_de_graca_revoga_tudo(client, scenario):
     client2.post("/api/v1/auth/refresh", headers=_csrf_headers())  # rotaciona -> old_raw_refresh fica revogado
     new_raw_refresh = client2.cookies.get(settings.refresh_cookie_name)
 
+    # Segunda cadeia INDEPENDENTE do MESMO usuário — simula um segundo
+    # dispositivo/aba são, que nunca participou da corrida/reuso acima.
+    client3 = TestClient(app)
+    client3.post(
+        "/api/v1/auth/login", json={"email": scenario.single_org_email, "password": scenario.password}
+    )
+    outra_cadeia_raw_refresh = client3.cookies.get(settings.refresh_cookie_name)
+
     # Empurra o revoked_at de old_raw_refresh pra bem fora da janela de
     # graça — simula reuso tardio, não uma corrida entre abas.
     _backdate_refresh_token(old_raw_refresh, sql_delta="revoked_at = revoked_at - interval '1 minute'")
 
-    from nexasalon_api.core.exceptions import UnauthorizedError
+    from nexasalon_api.core.exceptions import SessionRevokedError
     from nexasalon_api.services import auth as auth_service
 
-    with pytest.raises(UnauthorizedError):
+    with pytest.raises(SessionRevokedError):
         auth_service.refresh(old_raw_refresh)
 
-    # o token novo (emitido pela rotação) também foi revogado em cascata
-    with pytest.raises(UnauthorizedError):
+    # o token novo (emitido pela rotação) da MESMA cadeia também foi
+    # revogado em cascata — a cadeia inteira morre.
+    with pytest.raises(SessionRevokedError):
         auth_service.refresh(new_raw_refresh)
+
+    # A OUTRA cadeia do mesmo usuário sobrevive intacta — o ponto
+    # central desta rodada.
+    outra_resultado = auth_service.refresh(outra_cadeia_raw_refresh)
+    assert outra_resultado.access_token
+
+
+def test_revoke_chain_isolamento_multi_tenant(client, scenario):
+    """`revoke_chain` nunca atravessa usuário/organização: revogar a
+    cadeia de um usuário da Org A não afeta a sessão de um usuário
+    TOTALMENTE diferente, de outra organização (Org B) — isolamento
+    multi-tenant explicitamente exigido na validação desta rodada."""
+    client_a = TestClient(app)
+    client_a.post(
+        "/api/v1/auth/login", json={"email": scenario.single_org_email, "password": scenario.password}
+    )
+    org_a_old_refresh = client_a.cookies.get(settings.refresh_cookie_name)
+    client_a.post("/api/v1/auth/refresh", headers=_csrf_headers())  # rotaciona
+
+    # Usuário TOTALMENTE diferente, organização B.
+    client_b = TestClient(app)
+    login_b = client_b.post(
+        "/api/v1/auth/login", json={"email": scenario.multi_org_email, "password": scenario.password}
+    ).json()
+    client_b.post(
+        "/api/v1/auth/select-organization",
+        json={"org_selection_token": login_b["org_selection_token"], "organization_id": str(scenario.org_b_id)},
+    )
+    org_b_raw_refresh = client_b.cookies.get(settings.refresh_cookie_name)
+
+    _backdate_refresh_token(org_a_old_refresh, sql_delta="revoked_at = revoked_at - interval '1 minute'")
+
+    from nexasalon_api.core.exceptions import SessionRevokedError
+    from nexasalon_api.services import auth as auth_service
+
+    with pytest.raises(SessionRevokedError):
+        auth_service.refresh(org_a_old_refresh)
+
+    # A sessão da Org B, usuário diferente, nunca foi tocada.
+    result_b = auth_service.refresh(org_b_raw_refresh)
+    assert result_b.access_token
+    assert str(result_b.organization_id) == str(scenario.org_b_id)
 
 
 def test_refresh_reuso_dentro_da_janela_de_graca_e_corrida_benigna(client, scenario):
@@ -459,10 +516,10 @@ def test_refresh_apos_12h_de_inatividade_e_negado(client, scenario):
     raw_refresh = client.cookies.get(settings.refresh_cookie_name)
     _backdate_refresh_token(raw_refresh, sql_delta="last_used_at = last_used_at - interval '13 hours'")
 
-    from nexasalon_api.core.exceptions import UnauthorizedError
+    from nexasalon_api.core.exceptions import SessionExpiredInactivityError
     from nexasalon_api.services import auth as auth_service
 
-    with pytest.raises(UnauthorizedError):
+    with pytest.raises(SessionExpiredInactivityError):
         auth_service.refresh(raw_refresh)
 
 
@@ -498,10 +555,10 @@ def test_refresh_apos_7_dias_absolutos_e_negado_mesmo_com_uso_continuo(client, s
         ),
     )
 
-    from nexasalon_api.core.exceptions import UnauthorizedError
+    from nexasalon_api.core.exceptions import SessionExpiredAbsoluteError
     from nexasalon_api.services import auth as auth_service
 
-    with pytest.raises(UnauthorizedError):
+    with pytest.raises(SessionExpiredAbsoluteError):
         auth_service.refresh(raw_refresh)
 
 
@@ -556,11 +613,86 @@ def test_refresh_token_invalido_via_service(scenario):
     """Cobre o caso de valor de cookie adulterado/nunca existiu — via
     chamada direta ao service, já que o TestClient não permite setar um
     cookie arbitrário facilmente sem passar por /login primeiro."""
-    from nexasalon_api.core.exceptions import UnauthorizedError
+    from nexasalon_api.core.exceptions import RefreshTokenInvalidError
     from nexasalon_api.services import auth as auth_service
 
-    with pytest.raises(UnauthorizedError):
+    with pytest.raises(RefreshTokenInvalidError):
         auth_service.refresh("nunca-existiu")
+
+
+# ---------------------------------------------------------------------
+# Telemetria estruturada (`auth_events`, rodada "logout indevido")
+# ---------------------------------------------------------------------
+
+
+def _last_auth_event(user_id=None):
+    session = SessionLocal()
+    try:
+        from nexasalon_api.models.auth_event import AuthEvent
+
+        stmt = select(AuthEvent).order_by(AuthEvent.id.desc())
+        if user_id is not None:
+            stmt = stmt.where(AuthEvent.user_id == user_id)
+        return session.scalars(stmt).first()
+    finally:
+        session.close()
+
+
+def test_refresh_bem_sucedido_grava_evento_refresh_success(client, scenario):
+    _login(client, scenario.single_org_email, scenario.password)
+    resp = client.post(
+        "/api/v1/auth/refresh", headers={**_csrf_headers(), "X-Request-Id": "corr-teste-123"}
+    )
+    assert resp.status_code == 200
+
+    auth_event = _last_auth_event(user_id=scenario.single_org_user_id)
+    assert auth_event is not None
+    assert auth_event.event_type == "refresh_success"
+    assert auth_event.correlation_id == "corr-teste-123"
+    assert auth_event.organization_id == scenario.org_a_id
+
+
+def test_reuso_fora_da_graca_grava_evento_e_nunca_contem_segredo(client, scenario):
+    client2 = TestClient(app)
+    client2.post(
+        "/api/v1/auth/login", json={"email": scenario.recep_email, "password": scenario.password}
+    )
+    old_raw_refresh = client2.cookies.get(settings.refresh_cookie_name)
+    client2.post("/api/v1/auth/refresh", headers=_csrf_headers())
+    _backdate_refresh_token(old_raw_refresh, sql_delta="revoked_at = revoked_at - interval '1 minute'")
+
+    from nexasalon_api.core.exceptions import SessionRevokedError
+    from nexasalon_api.services import auth as auth_service
+
+    with pytest.raises(SessionRevokedError):
+        auth_service.refresh(old_raw_refresh)
+
+    auth_event = _last_auth_event(user_id=scenario.recep_user_id)
+    assert auth_event is not None
+    assert auth_event.event_type == "refresh_reuse_chain_revoked"
+    # NUNCA o token bruto, hash, cookie ou qualquer segredo no detail.
+    assert old_raw_refresh not in (auth_event.detail or "")
+    assert "sessao" in (auth_event.detail or "") or "sessão" in (auth_event.detail or "")
+
+
+def test_desativar_membership_grava_evento_membership_revoked_sessions(client, scenario):
+    owner_body = _login(client, scenario.single_org_email, scenario.password)
+    owner_access = owner_body["tokens"]["access_token"]
+
+    recep_client = TestClient(app)
+    recep_client.post(
+        "/api/v1/auth/login", json={"email": scenario.recep_email, "password": scenario.password}
+    )
+
+    deactivate_resp = client.patch(
+        f"/api/v1/users/{scenario.recep_membership_id}/deactivate",
+        headers=_auth_headers(owner_access),
+    )
+    assert deactivate_resp.status_code == 200, deactivate_resp.text
+
+    auth_event = _last_auth_event(user_id=scenario.recep_user_id)
+    assert auth_event is not None
+    assert auth_event.event_type == "membership_revoked_sessions"
 
 
 # ---------------------------------------------------------------------

@@ -29,6 +29,7 @@ from nexasalon_api.models.identity import (
 from nexasalon_api.models.rbac import Permission
 from nexasalon_api.repositories import (
     audit_log_repo,
+    auth_event_repo,
     membership_repo,
     professional_repo,
     rbac_repo,
@@ -238,7 +239,16 @@ def set_membership_status(
     # implícita na próxima request/refresh — ainda próxima do imediato,
     # mas nunca uma ação própria e auditável como esta).
     if old_status == MembershipStatus.ACTIVE and status != MembershipStatus.ACTIVE:
-        refresh_token_repo.revoke_all_for_user(session, membership.user_id, datetime.now(timezone.utc))
+        revoked_count = refresh_token_repo.revoke_all_for_user(
+            session, membership.user_id, datetime.now(timezone.utc)
+        )
+        auth_event_repo.create(
+            session,
+            event_type="membership_revoked_sessions",
+            user_id=membership.user_id,
+            organization_id=membership.organization_id,
+            detail=f"{revoked_count} sessao(oes) revogada(s) - membership {status.value}",
+        )
 
     session.flush()
     audit_log_repo.create(

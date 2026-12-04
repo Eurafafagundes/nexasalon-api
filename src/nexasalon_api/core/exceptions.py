@@ -57,6 +57,55 @@ class ForbiddenError(DomainError):
     error_type = "forbidden"
 
 
+# Subtipos de UnauthorizedError/ForbiddenError específicos pra
+# `services/auth.py::refresh` (rodada "logout indevido") — mesmo status
+# HTTP de sempre, só um `error_type` distinto por `type`. Sem isso, o
+# frontend não tinha como diferenciar "falha transitória" de "sessão de
+# fato morta" sem comparar string de mensagem (frágil, muda com i18n).
+# NUNCA tratar como transitório/retentável — ver `client.ts::isTransientError`.
+class RefreshTokenInvalidError(UnauthorizedError):
+    """Cookie de refresh ausente, ou token que nunca existiu/garbage —
+    nunca houve sessão válida pra recuperar."""
+
+    error_type = "refresh_token_invalid"
+
+
+class SessionExpiredInactivityError(UnauthorizedError):
+    """Última atividade há mais de `refresh_token_inactivity_hours`."""
+
+    error_type = "session_expired_inactivity"
+
+
+class SessionExpiredAbsoluteError(UnauthorizedError):
+    """Sessão atingiu o limite absoluto de `refresh_token_ttl_days` desde
+    o login original — nunca se estende, mesmo com atividade contínua."""
+
+    error_type = "session_expired_absolute"
+
+
+class SessionRevokedError(UnauthorizedError):
+    """Reuso de um refresh token já rotacionado, fora da janela de graça
+    — a CADEIA de sessão foi revogada por segurança (ver
+    `repositories/refresh_token_repo.py::revoke_chain`)."""
+
+    error_type = "session_revoked"
+
+
+class MembershipInvalidError(ForbiddenError):
+    """Membership removida/inativa associada ao refresh token
+    apresentado — acesso revogado, nunca contornável por retry."""
+
+    error_type = "membership_invalid"
+
+
+class CsrfRequiredError(ForbiddenError):
+    """Header de proteção CSRF ausente em `/auth/refresh`/`/auth/logout`
+    — nunca deveria acontecer numa chamada legítima do frontend; tratado
+    como terminal, nunca retentado."""
+
+    error_type = "csrf_required"
+
+
 class TooManyRequestsError(DomainError):
     """Limite de tentativas excedido num endpoint sensível (login,
     refresh, seleção de organização) — ver `core/rate_limit.py`."""

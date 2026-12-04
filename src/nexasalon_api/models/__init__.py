@@ -7,6 +7,7 @@ importado aqui, senão fica invisível para o autogenerate.
 """
 from .base import Base  # noqa: F401
 from .auth import RefreshToken  # noqa: F401
+from .auth_event import AuthEvent  # noqa: F401
 from .organization import Organization, Branch  # noqa: F401
 from .organization_public_page import OrganizationPublicPage  # noqa: F401
 from .organization_public_link import OrganizationPublicLink  # noqa: F401
@@ -36,6 +37,7 @@ from .audit import AuditLog  # noqa: F401
 __all__ = [
     "Base",
     "RefreshToken",
+    "AuthEvent",
     "Organization",
     "OrganizationPublicPage",
     "OrganizationPublicLink",

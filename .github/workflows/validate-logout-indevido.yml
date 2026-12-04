@@ -1,0 +1,114 @@
+name: Validação — correção do logout indevido (sessão/auth)
+
+# Só dispara nesta branch exclusiva de validação — nunca em main, nunca
+# em push normal de outra branch. NÃO aciona deploy no Render nem na
+# Vercel (nenhuma das duas plataformas observa esta branch).
+on:
+  push:
+    branches:
+      - fix/logout-indevido-sessao
+  workflow_dispatch: {}
+
+jobs:
+  logout-indevido-validation:
+    name: Revogação por cadeia + taxonomia de erro + telemetria (auth_events)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "Instalar dependências (extras de dev: pgserver, pytest, httpx)"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # Postgres ISOLADO e TEMPORÁRIO, próprio deste step (nunca aponta
+      # pro Neon) — valida o ciclo completo upgrade/downgrade/re-upgrade
+      # da migration 0066 (cria a tabela auth_events) isoladamente.
+      - name: "Migration 0066 — round-trip (upgrade / downgrade / re-upgrade)"
+        run: |
+          set +e
+          python - <<'PY' > migration_roundtrip.log 2>&1
+          import os, subprocess, sys
+          from pathlib import Path
+          import pgserver
+          import psycopg
+
+          PGDATA = str(Path.cwd() / ".pgdata_migration_check")
+          srv = pgserver.get_server(PGDATA)
+          srv.psql("CREATE DATABASE nexasalon_migration_check;")
+          url = f"postgresql+psycopg://postgres:@/nexasalon_migration_check?host={PGDATA}"
+          env = os.environ.copy()
+          env["NEXASALON_DATABASE_URL"] = url
+
+          def run_alembic(*args):
+              r = subprocess.run(["alembic", *args], env=env, capture_output=True, text=True)
+              print(r.stdout)
+              print(r.stderr)
+              if r.returncode != 0:
+                  sys.exit(1)
+
+          def has_table():
+              with psycopg.connect(host=PGDATA, dbname="nexasalon_migration_check", user="postgres") as conn:
+                  with conn.cursor() as cur:
+                      cur.execute(
+                          "SELECT 1 FROM information_schema.tables WHERE table_name = 'auth_events'"
+                      )
+                      return cur.fetchone() is not None
+
+          run_alembic("upgrade", "0066")
+          assert has_table(), "pos-upgrade: tabela auth_events deveria existir"
+          print("upgrade OK: tabela auth_events existe")
+
+          run_alembic("downgrade", "-1")
+          assert not has_table(), "pos-downgrade: tabela deveria ter sido removida"
+          print("downgrade OK: tabela removida")
+
+          run_alembic("upgrade", "0066")
+          assert has_table(), "pos-re-upgrade: tabela deveria existir de novo"
+          print("re-upgrade OK: tabela existe de novo")
+
+          print("OK: round-trip da migration 0066 validado por completo.")
+          PY
+          code=$?
+          cat migration_roundtrip.log
+          if [ "$code" -ne 0 ]; then
+            encoded=$(tail -n 100 migration_roundtrip.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Migration 0066 round-trip falhou (exit $code)::$encoded"
+          fi
+          exit $code
+
+      # `tests/conftest.py` aplica "heads" (0066 inclusa) antes de
+      # qualquer teste rodar, num Postgres isolado próprio dos testes.
+      - name: "Autenticação — suite completa (test_auth.py)"
+        run: |
+          set +e
+          pytest tests/test_auth.py -v > pytest_auth.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_auth.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Lista completa de falhas - test_auth::$summary"
+            encoded=$(tail -n 150 pytest_auth.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=pytest test_auth falhou (exit $code) - ultimas 150 linhas::$encoded"
+          fi
+          exit $code
+
+      # Regressão de RBAC/usuários — confirma que trocar
+      # revoke_all_for_user por revoke_chain na reuse detection não
+      # quebrou a desativação de membership (que continua global de
+      # propósito) nem nenhum outro fluxo de gestão de usuários.
+      - name: "Regressão — gestão de usuários (desativação de membership)"
+        run: |
+          set +e
+          pytest tests/test_user_management.py -v > pytest_regression.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_regression.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Lista completa de falhas - regressao RBAC/usuarios::$summary"
+            encoded=$(tail -n 100 pytest_regression.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=pytest regressao falhou (exit $code) - ultimas 100 linhas::$encoded"
+          fi
+          exit $code

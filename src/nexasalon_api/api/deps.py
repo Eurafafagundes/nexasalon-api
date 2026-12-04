@@ -32,6 +32,7 @@ from nexasalon_api.core.config import settings
 from nexasalon_api.core.db import SessionLocal
 from nexasalon_api.core.dev_auth import get_current_actor_DEV_ONLY
 from nexasalon_api.core.exceptions import (
+    CsrfRequiredError,
     ForbiddenError,
     NotFoundError,
     UnauthorizedError,
@@ -406,7 +407,7 @@ def require_csrf_header(request: Request) -> None:
     Login não precisa disso: não depende de nenhum cookie ambiente, o
     próprio corpo da requisição já é a prova de posse das credenciais."""
     if request.headers.get(settings.csrf_header_name) is None:
-        raise ForbiddenError(
+        raise CsrfRequiredError(
             f"Header '{settings.csrf_header_name}' é obrigatório nesta rota (proteção CSRF)."
         )
 
