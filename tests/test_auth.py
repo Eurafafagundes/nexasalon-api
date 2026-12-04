@@ -726,7 +726,11 @@ def test_refresh_sem_header_csrf_e_negado(client, scenario):
     _login(client, scenario.single_org_email, scenario.password)
     resp = client.post("/api/v1/auth/refresh")  # sem o header
     assert resp.status_code == 403
-    assert resp.json()["error"]["type"] == "forbidden"
+    # Rodada "logout indevido": `error_type` específico
+    # (`CsrfRequiredError`), não mais o `forbidden` genérico — permite o
+    # frontend diferenciar isto de "membership inválida" sem comparar
+    # string de mensagem.
+    assert resp.json()["error"]["type"] == "csrf_required"
 
 
 def test_logout_sem_header_csrf_e_negado(client, scenario):
