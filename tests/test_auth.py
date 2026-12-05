@@ -1570,6 +1570,36 @@ def test_rate_limit_refresh_por_sessao_isola_tentativa_excessiva_do_orcamento_de
     assert resp_b.status_code == 401  # refresh_token_invalid, nunca 429
 
 
+def test_rotacao_do_refresh_token_nao_compromete_o_limite_por_sessao(client, scenario, monkeypatch):
+    """Checklist de publicação — "confirmar que a rotação do refresh
+    token não compromete a proteção do rate limiter por sessão": a
+    chave de sessão é o hash do cookie BRUTO, e o refresh token
+    ROTACIONA a cada sucesso — por design, uma sequência de rotações
+    legítimas nunca acumula na mesma chave de sessão (o limite por
+    sessão existe pra isolar um cookie PRESO que nunca rotaciona,
+    nunca pra conter uso legítimo). Confirma as duas pontas: (1) o
+    limite de sessão (2) nunca bloqueia rotações legítimas mesmo
+    passando de 4 refreshes seguidos; (2) o orçamento COMPARTILHADO de
+    IP (4) continua sendo o backstop real contra uma sessão que
+    rotaciona rápido demais — nunca removido/alargado como atalho."""
+    monkeypatch.setattr(settings, "rate_limit_enabled", True)
+    monkeypatch.setattr(settings, "rate_limit_refresh_session_max_attempts", 2)
+    monkeypatch.setattr(settings, "rate_limit_refresh_session_window_seconds", 60)
+    monkeypatch.setattr(settings, "rate_limit_refresh_max_attempts", 4)
+    monkeypatch.setattr(settings, "rate_limit_refresh_window_seconds", 60)
+    rate_limiter.reset()
+
+    _login(client, scenario.single_org_email, scenario.password)
+
+    statuses = []
+    for _ in range(6):
+        resp = client.post("/api/v1/auth/refresh", headers=_csrf_headers())
+        statuses.append(resp.status_code)
+
+    assert statuses[:4] == [200, 200, 200, 200]
+    assert all(s == 429 for s in statuses[4:])
+
+
 def test_rate_limit_refresh_grava_telemetria_por_ip_e_por_sessao(client, monkeypatch):
     monkeypatch.setattr(settings, "rate_limit_enabled", True)
     monkeypatch.setattr(settings, "rate_limit_refresh_session_max_attempts", 1)
