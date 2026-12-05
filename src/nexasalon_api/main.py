@@ -111,7 +111,16 @@ app.add_middleware(
     allow_origins=settings.cors_allowed_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", settings.csrf_header_name],
+    # `X-Request-Id`: incidente real de produção (05/12) — `authApi.refresh`
+    # manda este header em TODA chamada de `/auth/refresh` desde a rodada
+    # "logout indevido" (ver `auth-context.tsx::refreshWithRetry`), mas
+    # nunca esteve nesta lista. Starlette rejeita o PREFLIGHT inteiro com
+    # 400 "Disallowed CORS headers" quando o browser pede autorização pra
+    # mandar um header fora desta lista — nunca chega a ser um 401/403 da
+    # aplicação, o refresh via cookie simplesmente nunca saía do
+    # navegador. Confirmado via OPTIONS real contra produção antes desta
+    # correção.
+    allow_headers=["Authorization", "Content-Type", settings.csrf_header_name, "X-Request-Id"],
 )
 
 
