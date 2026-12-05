@@ -1467,6 +1467,144 @@ def test_producao_recusa_subir_com_rate_limit_desligado():
 
 
 # ---------------------------------------------------------------------
+# Rate limiting de /auth/refresh (rodada "logout indevido pt.2") —
+# TASK A: confirmar 429 de verdade, auditar o algoritmo (rejeição NUNCA
+# prolonga a janela), isolar sessão de IP, Retry-After de verdade.
+# ---------------------------------------------------------------------
+
+
+def test_rate_limit_refresh_bloqueia_apos_o_limite_por_ip_com_retry_after(client, monkeypatch):
+    """Confirma, de ponta a ponta via HTTP real, que requisições de
+    refresh excedentes recebem 429 — não é só teoria de código."""
+    monkeypatch.setattr(settings, "rate_limit_enabled", True)
+    monkeypatch.setattr(settings, "rate_limit_refresh_max_attempts", 3)
+    monkeypatch.setattr(settings, "rate_limit_refresh_window_seconds", 60)
+    # limite por sessão bem maior aqui — este teste quer isolar
+    # especificamente o comportamento do limite por IP.
+    monkeypatch.setattr(settings, "rate_limit_refresh_session_max_attempts", 1000)
+    rate_limiter.reset()
+
+    # cookie nunca emitido de verdade — cada tentativa falha em
+    # `services/auth.py` (refresh_token_invalid), mas isso só acontece
+    # DEPOIS do rate limit já ter contado a tentativa.
+    client.cookies.set(settings.refresh_cookie_name, "token-nunca-emitido")
+
+    for _ in range(3):
+        resp = client.post("/api/v1/auth/refresh", headers=_csrf_headers())
+        assert resp.status_code == 401
+
+    blocked = client.post("/api/v1/auth/refresh", headers=_csrf_headers())
+    assert blocked.status_code == 429
+    assert blocked.json()["error"]["type"] == "rate_limited"
+    # Retry-After é o header HTTP padrão de verdade, não só
+    # `details.retry_after_seconds` no corpo.
+    assert "Retry-After" in blocked.headers
+    assert int(blocked.headers["Retry-After"]) >= 1
+    assert blocked.json()["error"]["details"]["retry_after_seconds"] is not None
+
+
+def test_rate_limit_refresh_tentativas_rejeitadas_nao_prolongam_a_janela(monkeypatch):
+    """Auditoria do algoritmo (Task A): uma tentativa REJEITADA nunca
+    deveria empurrar a janela de bloqueio pra mais longe — senão um
+    cliente insistindo (exatamente o que o retry do frontend faz) nunca
+    deixaria a janela esvaziar. Testa `InMemoryRateLimiter` direto, sem
+    precisar de HTTP nem de tempo real decorrido."""
+    import nexasalon_api.core.rate_limit as rate_limit_module
+    from nexasalon_api.core.exceptions import TooManyRequestsError
+    from nexasalon_api.core.rate_limit import InMemoryRateLimiter
+
+    limiter = InMemoryRateLimiter()
+    fake_now = [1000.0]
+    monkeypatch.setattr(rate_limit_module.time, "monotonic", lambda: fake_now[0])
+
+    limiter.hit("k", max_attempts=2, window_seconds=10)
+    limiter.hit("k", max_attempts=2, window_seconds=10)
+    # 3ª tentativa: rejeitada. Repete a rejeição várias vezes — se
+    # alguma delas prolongasse a janela, a janela nunca esvaziaria.
+    for _ in range(5):
+        with pytest.raises(TooManyRequestsError):
+            limiter.hit("k", max_attempts=2, window_seconds=10)
+        fake_now[0] += 0.01
+
+    # avança só o suficiente pra janela original (baseada nos dois HITS
+    # aceitos em t=1000.0) esvaziar — nunca being empurrada pelas
+    # rejeições acima, que aconteceram quase no mesmo instante.
+    fake_now[0] = 1000.0 + 10.01
+    limiter.hit("k", max_attempts=2, window_seconds=10)  # não deveria levantar
+
+
+def test_rate_limit_refresh_por_sessao_isola_tentativa_excessiva_do_orcamento_de_ip(client, monkeypatch):
+    """TASK A — "avaliar limitação por sessão combinada com proteção
+    global por IP": uma ÚNICA sessão insistindo (bug de retry, rede
+    ruim) esgota seu PRÓPRIO limite bem antes de consumir o orçamento
+    compartilhado do IP — outros dispositivos/funcionários do mesmo
+    estabelecimento continuam conseguindo renovar normalmente."""
+    monkeypatch.setattr(settings, "rate_limit_enabled", True)
+    monkeypatch.setattr(settings, "rate_limit_refresh_session_max_attempts", 3)
+    monkeypatch.setattr(settings, "rate_limit_refresh_session_window_seconds", 60)
+    monkeypatch.setattr(settings, "rate_limit_refresh_max_attempts", 10)
+    monkeypatch.setattr(settings, "rate_limit_refresh_window_seconds", 60)
+    rate_limiter.reset()
+
+    # "Sessão A" (um dispositivo): cookie fixo, nunca rotaciona porque
+    # nunca é válido — simula exatamente o cenário real (retry insistindo
+    # sobre o MESMO cookie que nunca chega a renovar).
+    client.cookies.set(settings.refresh_cookie_name, "cookie-fixo-sessao-a")
+    statuses_a = []
+    for _ in range(8):
+        resp = client.post("/api/v1/auth/refresh", headers=_csrf_headers())
+        statuses_a.append(resp.status_code)
+
+    # as 3 primeiras tentativas da sessão A contam pro orçamento de IP
+    # (401, refresh_token_invalid); as 5 seguintes são rejeitadas pelo
+    # limite DA SESSÃO — nunca chegam a tocar o orçamento de IP.
+    assert statuses_a[:3] == [401, 401, 401]
+    assert all(s == 429 for s in statuses_a[3:])
+
+    # "Sessão B" (outro dispositivo, mesmo IP — mesmo TestClient/socket
+    # nesta simulação): cookie DIFERENTE, nunca tocado pela sessão A.
+    # Com só 3 hits de IP consumidos pela sessão A (não 8), a sessão B
+    # ainda tem orçamento de IP de sobra.
+    client.cookies.set(settings.refresh_cookie_name, "cookie-fixo-sessao-b")
+    resp_b = client.post("/api/v1/auth/refresh", headers=_csrf_headers())
+    assert resp_b.status_code == 401  # refresh_token_invalid, nunca 429
+
+
+def test_rate_limit_refresh_grava_telemetria_por_ip_e_por_sessao(client, monkeypatch):
+    monkeypatch.setattr(settings, "rate_limit_enabled", True)
+    monkeypatch.setattr(settings, "rate_limit_refresh_session_max_attempts", 1)
+    monkeypatch.setattr(settings, "rate_limit_refresh_session_window_seconds", 60)
+    monkeypatch.setattr(settings, "rate_limit_refresh_max_attempts", 1000)
+    rate_limiter.reset()
+
+    client.cookies.set(settings.refresh_cookie_name, "cookie-fixo-telemetria")
+    client.post("/api/v1/auth/refresh", headers={**_csrf_headers(), "X-Request-Id": "corr-rl-1"})
+    blocked = client.post("/api/v1/auth/refresh", headers={**_csrf_headers(), "X-Request-Id": "corr-rl-2"})
+    assert blocked.status_code == 429
+
+    event = _last_auth_event()
+    assert event.event_type == "refresh_rate_limited_session"
+    assert event.correlation_id == "corr-rl-2"
+    assert event.user_id is None
+    # nunca o cookie/token em claro no detail.
+    assert event.detail is None or "cookie-fixo-telemetria" not in event.detail
+
+
+def test_refresh_csrf_ausente_grava_telemetria(client, monkeypatch):
+    monkeypatch.setattr(settings, "rate_limit_enabled", True)
+    rate_limiter.reset()
+
+    resp = client.post("/api/v1/auth/refresh", headers={"X-Request-Id": "corr-csrf-1"})
+    assert resp.status_code == 403
+    assert resp.json()["error"]["type"] == "csrf_required"
+
+    event = _last_auth_event()
+    assert event.event_type == "refresh_csrf_missing"
+    assert event.correlation_id == "corr-csrf-1"
+    assert event.detail == "/api/v1/auth/refresh"
+
+
+# ---------------------------------------------------------------------
 # Cross-tenant: usuário de uma org nunca lê/edita dados da outra,
 # mesmo manipulando IDs manualmente.
 # ---------------------------------------------------------------------

@@ -35,13 +35,20 @@ from nexasalon_api.core.exceptions import (
     CsrfRequiredError,
     ForbiddenError,
     NotFoundError,
+    TooManyRequestsError,
     UnauthorizedError,
 )
 from nexasalon_api.core.rate_limit import rate_limiter
-from nexasalon_api.core.security import InvalidTokenError, TokenType, decode_token
+from nexasalon_api.core.security import (
+    InvalidTokenError,
+    TokenType,
+    decode_token,
+    hash_opaque_token,
+)
 from nexasalon_api.models.enums import MembershipStatus
 from nexasalon_api.models.organization import Organization
 from nexasalon_api.repositories import (
+    auth_event_repo,
     customer_account_repo,
     membership_repo,
     organization_repo,
@@ -372,13 +379,41 @@ def rate_limit_signup(request: Request) -> None:
 
 
 def rate_limit_refresh(request: Request) -> None:
+    """Rodada "logout indevido pt.2" — DUAS checagens independentes,
+    sempre nesta ordem (sessão primeiro): a sessão com problema é
+    interceptada ANTES de consumir o orçamento compartilhado do IP,
+    então um funcionário com rede ruim nunca bloqueia os colegas no
+    mesmo estabelecimento/IP. Nenhuma correção automática do frontend
+    (retry/backoff) consegue contornar isto — rejeição aqui acontece
+    ANTES de `services/auth.py::refresh` existir, por isso a telemetria
+    é gravada aqui mesmo, nunca lá (ver `auth_event_repo.record_safe`,
+    nunca `auth_event_repo.create` direto — este código não tem uma
+    sessão de banco própria aberta pra reaproveitar)."""
     if not settings.rate_limit_enabled:
         return
-    rate_limiter.hit(
-        f"refresh:{_client_ip(request)}",
-        max_attempts=settings.rate_limit_refresh_max_attempts,
-        window_seconds=settings.rate_limit_refresh_window_seconds,
-    )
+    correlation_id = getattr(request.state, "request_id", None)
+    raw_refresh_token = request.cookies.get(settings.refresh_cookie_name)
+    if raw_refresh_token:
+        try:
+            rate_limiter.hit(
+                f"refresh_session:{hash_opaque_token(raw_refresh_token)}",
+                max_attempts=settings.rate_limit_refresh_session_max_attempts,
+                window_seconds=settings.rate_limit_refresh_session_window_seconds,
+            )
+        except TooManyRequestsError:
+            auth_event_repo.record_safe(
+                event_type="refresh_rate_limited_session", correlation_id=correlation_id
+            )
+            raise
+    try:
+        rate_limiter.hit(
+            f"refresh:{_client_ip(request)}",
+            max_attempts=settings.rate_limit_refresh_max_attempts,
+            window_seconds=settings.rate_limit_refresh_window_seconds,
+        )
+    except TooManyRequestsError:
+        auth_event_repo.record_safe(event_type="refresh_rate_limited_ip", correlation_id=correlation_id)
+        raise
 
 
 def rate_limit_select_organization(request: Request) -> None:
@@ -407,6 +442,15 @@ def require_csrf_header(request: Request) -> None:
     Login não precisa disso: não depende de nenhum cookie ambiente, o
     próprio corpo da requisição já é a prova de posse das credenciais."""
     if request.headers.get(settings.csrf_header_name) is None:
+        # Mesmo raciocínio de `rate_limit_refresh` acima: rejeição
+        # ANTES de `services/auth.py` existir — sem isto, este motivo de
+        # falha nunca aparecia em `auth_events`, mesmo sendo um dos
+        # pontos de rejeição mais cedo do fluxo de refresh/logout.
+        auth_event_repo.record_safe(
+            event_type="refresh_csrf_missing",
+            correlation_id=getattr(request.state, "request_id", None),
+            detail=request.url.path,
+        )
         raise CsrfRequiredError(
             f"Header '{settings.csrf_header_name}' é obrigatório nesta rota (proteção CSRF)."
         )

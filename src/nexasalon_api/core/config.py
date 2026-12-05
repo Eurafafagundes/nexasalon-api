@@ -221,6 +221,20 @@ class Settings(BaseSettings):
     rate_limit_refresh_window_seconds: int = 300
     rate_limit_select_organization_max_attempts: int = 20
     rate_limit_select_organization_window_seconds: int = 300
+    # Rodada "logout indevido pt.2" — dimensão complementar ao limite por
+    # IP acima (`rate_limit_refresh_*`): aquele é por IP, então múltiplos
+    # funcionários/dispositivos do MESMO estabelecimento (um único IP
+    # público via NAT/Wi-Fi) compartilham o mesmo balde — uma única
+    # sessão com problema (rede ruim, aba travada) pode esgotar o limite
+    # pra TODO MUNDO naquele IP. Esta chave adicional é por SESSÃO (hash
+    # do cookie de refresh, nunca o valor em claro — ver
+    # `api/deps.py::rate_limit_refresh`), bem mais permissiva (uma única
+    # sessão legítima não deveria se aproximar disto em uso normal) —
+    # intercepta a sessão com problema BEM antes que ela consuma o
+    # orçamento compartilhado do IP. As DUAS checagens rodam sempre
+    # juntas; nenhuma substitui a outra.
+    rate_limit_refresh_session_max_attempts: int = 10
+    rate_limit_refresh_session_window_seconds: int = 60
     # Agendamento Online público (Etapa K) — SEM autenticação nenhuma,
     # então rate limit é a única proteção contra abuso automatizado.
     # `_max_attempts`/`_window_seconds` (sem sufixo `_create`) cobre a

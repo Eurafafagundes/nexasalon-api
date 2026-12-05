@@ -1,4 +1,5 @@
 import logging
+import math
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from nexasalon_api.api.v1.router import api_v1_router
 from nexasalon_api.core.config import settings
 from nexasalon_api.core.db import SessionLocal, engine, query_stats_var
-from nexasalon_api.core.exceptions import DomainError
+from nexasalon_api.core.exceptions import DomainError, TooManyRequestsError
 from nexasalon_api.core.logging import configure_logging
 
 configure_logging()
@@ -120,6 +121,27 @@ def handle_domain_error(request: Request, exc: DomainError) -> JSONResponse:
         status_code=exc.status_code,
         content={"error": {"type": exc.error_type, "message": exc.message, "details": exc.details}},
     )
+
+
+@app.exception_handler(TooManyRequestsError)
+def handle_too_many_requests(request: Request, exc: TooManyRequestsError) -> JSONResponse:
+    """Rodada "logout indevido pt.2" — além do `details.retry_after_seconds`
+    já devolvido no corpo (consumido pelo frontend, `client.ts::getRetryAfterMs`),
+    o header HTTP padrão `Retry-After` (RFC 9110, sempre inteiro em
+    segundos) passa a existir de verdade — qualquer cliente/ferramenta
+    que respeite o padrão (não só o nosso frontend) sabe quanto esperar,
+    sem precisar entender o formato do nosso corpo de erro. Handler
+    específico (em vez de só estender `handle_domain_error` genérico)
+    porque nenhum outro `DomainError` tem um "quando tentar de novo"
+    bem definido — só esta exceção carrega essa informação."""
+    response = JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"type": exc.error_type, "message": exc.message, "details": exc.details}},
+    )
+    retry_after_seconds = exc.details.get("retry_after_seconds") if isinstance(exc.details, dict) else None
+    if isinstance(retry_after_seconds, (int, float)):
+        response.headers["Retry-After"] = str(max(1, math.ceil(retry_after_seconds)))
+    return response
 
 
 @app.exception_handler(RequestValidationError)
