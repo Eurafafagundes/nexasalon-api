@@ -64,31 +64,36 @@ jobs:
                           "WHERE table_name = 'professionals' AND column_name = 'online_booking_min_advance_hours_override'"
                       )
                       prof_col = cur.fetchone() is not None
+                      # `pg_constraint` (catálogo do sistema) em vez de
+                      # `information_schema.check_constraints` -- mais
+                      # direto, sem depender de filtros de schema/catálogo
+                      # da view.
                       cur.execute(
-                          "SELECT 1 FROM information_schema.check_constraints "
-                          "WHERE constraint_name = 'online_booking_min_advance_hours_range'"
+                          "SELECT 1 FROM pg_constraint WHERE conname = 'online_booking_min_advance_hours_range'"
                       )
                       org_check = cur.fetchone() is not None
                       cur.execute(
-                          "SELECT 1 FROM information_schema.check_constraints "
-                          "WHERE constraint_name = 'online_booking_min_advance_hours_override_range'"
+                          "SELECT 1 FROM pg_constraint WHERE conname = 'online_booking_min_advance_hours_override_range'"
                       )
                       prof_check = cur.fetchone() is not None
                       return org_col, prof_col, org_check, prof_check
 
           run_alembic("upgrade", "0067")
-          org_col, prof_col, org_check, prof_check = columns_and_checks()
-          assert org_col and prof_col and org_check and prof_check, "pos-upgrade: colunas/checks deveriam existir"
+          state = columns_and_checks()
+          print("pos-upgrade:", dict(zip(["org_col", "prof_col", "org_check", "prof_check"], state)))
+          assert all(state), f"pos-upgrade: colunas/checks deveriam existir -- {state}"
           print("upgrade OK: colunas e CHECK constraints existem")
 
           run_alembic("downgrade", "-1")
-          org_col, prof_col, org_check, prof_check = columns_and_checks()
-          assert not (org_col or prof_col or org_check or prof_check), "pos-downgrade: nada deveria existir"
+          state = columns_and_checks()
+          print("pos-downgrade:", dict(zip(["org_col", "prof_col", "org_check", "prof_check"], state)))
+          assert not any(state), f"pos-downgrade: nada deveria existir -- {state}"
           print("downgrade OK: colunas e CHECK constraints removidas")
 
           run_alembic("upgrade", "0067")
-          org_col, prof_col, org_check, prof_check = columns_and_checks()
-          assert org_col and prof_col and org_check and prof_check, "pos-re-upgrade: colunas/checks deveriam existir de novo"
+          state = columns_and_checks()
+          print("pos-re-upgrade:", dict(zip(["org_col", "prof_col", "org_check", "prof_check"], state)))
+          assert all(state), f"pos-re-upgrade: colunas/checks deveriam existir de novo -- {state}"
           print("re-upgrade OK: colunas e CHECK constraints existem de novo")
 
           print("OK: round-trip da migration 0067 validado por completo.")
