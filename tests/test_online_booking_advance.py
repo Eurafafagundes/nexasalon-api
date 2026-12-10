@@ -462,6 +462,10 @@ def test_agendamento_manual_interno_nao_e_afetado_pela_antecedencia_online(clien
         f"/api/v1/professionals/{professional['id']}/services",
         json={"items": [{"service_id": service["id"]}]},
     )
+    c.put(
+        f"/api/v1/professionals/{professional['id']}/working-hours",
+        json={"items": [{"weekday": w, "start_time": "00:00:00", "end_time": "23:59:00"} for w in range(7)]},
+    )
     client = c.post("/api/v1/clients", json={"name": "Cliente Balcão"}).json()
     start_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
 
