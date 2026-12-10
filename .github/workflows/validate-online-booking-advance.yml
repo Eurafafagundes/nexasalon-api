@@ -78,7 +78,18 @@ jobs:
                       prof_check = cur.fetchone() is not None
                       return org_col, prof_col, org_check, prof_check
 
+          def list_check_constraints():
+              with psycopg.connect(host=PGDATA, dbname="nexasalon_migration_check", user="postgres") as conn:
+                  with conn.cursor() as cur:
+                      cur.execute(
+                          "SELECT c.relname, con.conname FROM pg_constraint con "
+                          "JOIN pg_class c ON con.conrelid = c.oid "
+                          "WHERE con.contype = 'c' AND c.relname IN ('organizations', 'professionals')"
+                      )
+                      return cur.fetchall()
+
           run_alembic("upgrade", "0067")
+          print("CHECK constraints em organizations/professionals:", list_check_constraints())
           state = columns_and_checks()
           print("pos-upgrade:", dict(zip(["org_col", "prof_col", "org_check", "prof_check"], state)))
           assert all(state), f"pos-upgrade: colunas/checks deveriam existir -- {state}"
