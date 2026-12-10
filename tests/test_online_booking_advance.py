@@ -99,6 +99,19 @@ def _public() -> TestClient:
     return TestClient(app)
 
 
+def _aligned_start_at(delta: timedelta) -> str:
+    """"Qualquer profissional" resolve o horário via
+    `compute_availability` (grade de slots de 15 min, ver
+    `services/availability.py::compute_availability`), não só a janela
+    de antecedência — diferente da reserva com `professional_id`
+    explícito, que nunca passa por essa grade. `America/Sao_Paulo` tem
+    offset em horas inteiras, então arredondar em UTC já alinha com a
+    grade local."""
+    target = datetime.now(timezone.utc) + delta
+    aligned_minute = (target.minute // 15) * 15
+    return target.replace(minute=aligned_minute, second=0, microsecond=0).isoformat()
+
+
 # ---------------------------------------------------------------------
 # Incidente real — antecedência mínima em HORAS combinada por MÁXIMO
 # com o piso histórico (minutos/"mesmo dia")
@@ -278,6 +291,10 @@ def test_put_settings_com_profissional_de_outra_organizacao_falha_sem_alterar_na
     _branch_b, professionals_b, _svc_b = _setup_service_and_professional(c_b)
     prof_b = professionals_b[0]
 
+    # `client_as` substitui o override no `app` compartilhado (ver sua
+    # docstring) — reatribui `c` pra voltar a autenticar como org_a
+    # antes de continuar usando esta variável.
+    c = client_as(org_a_actor)
     resp = c.put(
         "/api/v1/organization/online-booking-advance",
         json={
@@ -319,7 +336,7 @@ def test_qualquer_profissional_nunca_rejeita_horario_que_outro_profissional_aten
     )
 
     p = _public()
-    start_at = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
+    start_at = _aligned_start_at(timedelta(hours=3))
     token = _register_customer(p, phone="61900010004")
     resp = p.post(
         f"/api/v1/public/booking/{org['slug']}",
@@ -441,6 +458,10 @@ def test_agendamento_manual_interno_nao_e_afetado_pela_antecedencia_online(clien
     service = c.post(
         "/api/v1/services", json={"name": "Corte", "default_duration_minutes": 60, "default_price": "100.00"}
     ).json()
+    c.put(
+        f"/api/v1/professionals/{professional['id']}/services",
+        json={"items": [{"service_id": service["id"]}]},
+    )
     client = c.post("/api/v1/clients", json={"name": "Cliente Balcão"}).json()
     start_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
 
