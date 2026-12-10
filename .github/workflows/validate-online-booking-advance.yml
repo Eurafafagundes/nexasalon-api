@@ -64,16 +64,25 @@ jobs:
                           "WHERE table_name = 'professionals' AND column_name = 'online_booking_min_advance_hours_override'"
                       )
                       prof_col = cur.fetchone() is not None
-                      # `pg_constraint` (catálogo do sistema) em vez de
-                      # `information_schema.check_constraints` -- mais
-                      # direto, sem depender de filtros de schema/catálogo
-                      # da view.
+                      # Verifica por CONTEÚDO (`pg_get_constraintdef`), não
+                      # pelo nome literal -- a naming_convention do projeto
+                      # (`models/base.py`) prefixa/transforma o nome dado a
+                      # `op.create_check_constraint` (confirmado via
+                      # diagnóstico: "online_booking_min_advance_hours_range"
+                      # virou "ck_organizations_online_booking_min_advance_hours_range",
+                      # e a versão do profissional foi truncada com hash por
+                      # exceder 63 caracteres) -- nunca confiar no nome
+                      # literal passado na migration pra verificação.
                       cur.execute(
-                          "SELECT 1 FROM pg_constraint WHERE conname = 'online_booking_min_advance_hours_range'"
+                          "SELECT 1 FROM pg_constraint con JOIN pg_class c ON con.conrelid = c.oid "
+                          "WHERE c.relname = 'organizations' AND con.contype = 'c' "
+                          "AND pg_get_constraintdef(con.oid) LIKE '%online_booking_min_advance_hours%BETWEEN%'"
                       )
                       org_check = cur.fetchone() is not None
                       cur.execute(
-                          "SELECT 1 FROM pg_constraint WHERE conname = 'online_booking_min_advance_hours_override_range'"
+                          "SELECT 1 FROM pg_constraint con JOIN pg_class c ON con.conrelid = c.oid "
+                          "WHERE c.relname = 'professionals' AND con.contype = 'c' "
+                          "AND pg_get_constraintdef(con.oid) LIKE '%online_booking_min_advance_hours_override%BETWEEN%'"
                       )
                       prof_check = cur.fetchone() is not None
                       return org_col, prof_col, org_check, prof_check
