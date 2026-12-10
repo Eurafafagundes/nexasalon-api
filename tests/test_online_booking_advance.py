@@ -18,11 +18,13 @@ em HORAS pra NOVOS agendamentos). Cobre:
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from nexasalon_api.core.db import SessionLocal
 from nexasalon_api.core.exceptions import ValidationDomainError
+from nexasalon_api.core.rate_limit import rate_limiter
 from nexasalon_api.main import app
 from nexasalon_api.schemas.online_booking_advance import (
     OnlineBookingAdvanceUpdate,
@@ -31,6 +33,19 @@ from nexasalon_api.schemas.online_booking_advance import (
 from nexasalon_api.services import (
     online_booking_advance as online_booking_advance_service,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter():
+    """O rate limiter (`core/rate_limit.py`) é um singleton EM MEMÓRIA do
+    processo, compartilhado por TODAS as requisições do `TestClient`
+    (mesmo pseudo-IP) — sem isto, os muitos registros/reservas públicas
+    deste arquivo se acumulam entre os testes e derrubam chamadas de
+    SETUP/confirmação mais adiante com 429 (mesmo padrão de
+    `test_public_booking.py`)."""
+    rate_limiter.reset()
+    yield
+    rate_limiter.reset()
 
 
 def _enable_online_booking(c, **overrides):
