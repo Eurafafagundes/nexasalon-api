@@ -1,0 +1,41 @@
+name: Baseline check — regressão agendamento online (sem mudanças)
+
+# Workflow TEMPORÁRIO, só pra confirmar se 3 testes de
+# tests/test_public_booking_cancel_reschedule.py/test_appointment_routes.py
+# já falham em origin/main, SEM NENHUMA mudança da Etapa "Antecedência de
+# agendamento" — nunca deve ser mesclado em main.
+on:
+  push:
+    branches:
+      - baseline/regression-check-online-booking-advance
+  workflow_dispatch: {}
+
+jobs:
+  baseline-check:
+    name: Baseline — testes isolados sem a feature nova
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "Instalar dependências"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: "Testes isolados (baseline, sem a feature nova)"
+        run: |
+          set +e
+          pytest tests/test_public_booking_cancel_reschedule.py::test_cancelamento_habilitado_cancela_com_sucesso tests/test_public_booking_cancel_reschedule.py::test_reagendamento_respeita_jornada_do_profissional tests/test_appointment_routes.py::test_fluxo_completo_via_http -v > pytest_baseline.log 2>&1
+          code=$?
+          cat pytest_baseline.log
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            encoded=$(tail -n 100 pytest_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Baseline (sem mudanca nenhuma) - resumo::$summary"
+            echo "::error title=Baseline (sem mudanca nenhuma) - ultimas 100 linhas::$encoded"
+          fi
+          exit $code
