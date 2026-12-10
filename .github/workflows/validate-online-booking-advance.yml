@@ -101,7 +101,11 @@ jobs:
           code=$?
           cat migration_roundtrip.log
           if [ "$code" -ne 0 ]; then
-            encoded=$(tail -n 100 migration_roundtrip.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            # Filtra o ruído do log do alembic (uma linha "Running
+            # upgrade" por revisão, 67 linhas) ANTES do tail -- a
+            # anotação do GitHub tem limite de ~4000 caracteres, e sem
+            # isso o erro real (no fim do log) nunca sobrevive ao corte.
+            encoded=$(grep -v "Running upgrade" migration_roundtrip.log | tail -n 40 | sed ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=Migration 0067 round-trip falhou (exit $code)::$encoded"
           fi
           exit $code
