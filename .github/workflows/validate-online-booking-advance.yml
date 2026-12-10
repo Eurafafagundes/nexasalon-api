@@ -73,16 +73,21 @@ jobs:
                       # e a versão do profissional foi truncada com hash por
                       # exceder 63 caracteres) -- nunca confiar no nome
                       # literal passado na migration pra verificação.
+                      # `BETWEEN x AND y` nunca sobrevive em
+                      # `pg_get_constraintdef()` -- o Postgres canonicaliza
+                      # pra `(col >= x) AND (col <= y)` -- então o filtro
+                      # verifica só o nome da coluna, único o bastante por
+                      # tabela (só esta CHECK referencia esta coluna).
                       cur.execute(
                           "SELECT 1 FROM pg_constraint con JOIN pg_class c ON con.conrelid = c.oid "
                           "WHERE c.relname = 'organizations' AND con.contype = 'c' "
-                          "AND pg_get_constraintdef(con.oid) LIKE '%online_booking_min_advance_hours%BETWEEN%'"
+                          "AND pg_get_constraintdef(con.oid) LIKE '%online_booking_min_advance_hours%'"
                       )
                       org_check = cur.fetchone() is not None
                       cur.execute(
                           "SELECT 1 FROM pg_constraint con JOIN pg_class c ON con.conrelid = c.oid "
                           "WHERE c.relname = 'professionals' AND con.contype = 'c' "
-                          "AND pg_get_constraintdef(con.oid) LIKE '%online_booking_min_advance_hours_override%BETWEEN%'"
+                          "AND pg_get_constraintdef(con.oid) LIKE '%online_booking_min_advance_hours_override%'"
                       )
                       prof_check = cur.fetchone() is not None
                       return org_col, prof_col, org_check, prof_check
