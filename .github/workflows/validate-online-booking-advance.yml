@@ -1,0 +1,133 @@
+name: Validação — antecedência mínima do agendamento online
+
+# Só dispara nesta branch exclusiva de validação — nunca em main, nunca
+# em push normal de outra branch. NÃO aciona deploy no Render nem na
+# Vercel (nenhuma das duas plataformas observa esta branch).
+on:
+  push:
+    branches:
+      - feat/online-booking-min-advance-hours
+  workflow_dispatch: {}
+
+jobs:
+  online-booking-advance-validation:
+    name: Migration 0067 + antecedência mínima (padrão/override) + regressão de agendamento online
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "Instalar dependências (extras de dev: pgserver, pytest, httpx)"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # Postgres ISOLADO e TEMPORÁRIO, próprio deste step (nunca aponta
+      # pro Neon) — valida o ciclo completo upgrade/downgrade/re-upgrade
+      # da migration 0067 (colunas + CHECK constraints novas) isoladamente.
+      - name: "Migration 0067 — round-trip (upgrade / downgrade / re-upgrade)"
+        run: |
+          set +e
+          python - <<'PY' > migration_roundtrip.log 2>&1
+          import os, subprocess, sys
+          from pathlib import Path
+          import pgserver
+          import psycopg
+
+          PGDATA = str(Path.cwd() / ".pgdata_migration_check")
+          srv = pgserver.get_server(PGDATA)
+          srv.psql("CREATE DATABASE nexasalon_migration_check;")
+          url = f"postgresql+psycopg://postgres:@/nexasalon_migration_check?host={PGDATA}"
+          env = os.environ.copy()
+          env["NEXASALON_DATABASE_URL"] = url
+
+          def run_alembic(*args):
+              r = subprocess.run(["alembic", *args], env=env, capture_output=True, text=True)
+              print(r.stdout)
+              print(r.stderr)
+              if r.returncode != 0:
+                  sys.exit(1)
+
+          def columns_and_checks():
+              with psycopg.connect(host=PGDATA, dbname="nexasalon_migration_check", user="postgres") as conn:
+                  with conn.cursor() as cur:
+                      cur.execute(
+                          "SELECT 1 FROM information_schema.columns "
+                          "WHERE table_name = 'organizations' AND column_name = 'online_booking_min_advance_hours'"
+                      )
+                      org_col = cur.fetchone() is not None
+                      cur.execute(
+                          "SELECT 1 FROM information_schema.columns "
+                          "WHERE table_name = 'professionals' AND column_name = 'online_booking_min_advance_hours_override'"
+                      )
+                      prof_col = cur.fetchone() is not None
+                      cur.execute(
+                          "SELECT 1 FROM information_schema.check_constraints "
+                          "WHERE constraint_name = 'online_booking_min_advance_hours_range'"
+                      )
+                      org_check = cur.fetchone() is not None
+                      cur.execute(
+                          "SELECT 1 FROM information_schema.check_constraints "
+                          "WHERE constraint_name = 'online_booking_min_advance_hours_override_range'"
+                      )
+                      prof_check = cur.fetchone() is not None
+                      return org_col, prof_col, org_check, prof_check
+
+          run_alembic("upgrade", "0067")
+          org_col, prof_col, org_check, prof_check = columns_and_checks()
+          assert org_col and prof_col and org_check and prof_check, "pos-upgrade: colunas/checks deveriam existir"
+          print("upgrade OK: colunas e CHECK constraints existem")
+
+          run_alembic("downgrade", "-1")
+          org_col, prof_col, org_check, prof_check = columns_and_checks()
+          assert not (org_col or prof_col or org_check or prof_check), "pos-downgrade: nada deveria existir"
+          print("downgrade OK: colunas e CHECK constraints removidas")
+
+          run_alembic("upgrade", "0067")
+          org_col, prof_col, org_check, prof_check = columns_and_checks()
+          assert org_col and prof_col and org_check and prof_check, "pos-re-upgrade: colunas/checks deveriam existir de novo"
+          print("re-upgrade OK: colunas e CHECK constraints existem de novo")
+
+          print("OK: round-trip da migration 0067 validado por completo.")
+          PY
+          code=$?
+          cat migration_roundtrip.log
+          if [ "$code" -ne 0 ]; then
+            encoded=$(tail -n 100 migration_roundtrip.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Migration 0067 round-trip falhou (exit $code)::$encoded"
+          fi
+          exit $code
+
+      # Suite nova desta etapa — tolerância ZERO, precisa passar inteira.
+      - name: "Antecedência mínima do agendamento online (suite nova)"
+        run: |
+          set +e
+          pytest tests/test_online_booking_advance.py -v > pytest_online_booking_advance.log 2>&1
+          code=$?
+          cat pytest_online_booking_advance.log
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_online_booking_advance.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Suite nova test_online_booking_advance falhou::$summary"
+          fi
+          exit $code
+
+      # Regressão — Agendamento Online público (disponibilidade,
+      # confirmação, "Qualquer profissional", antecedência histórica) e
+      # Cancelamento/Reagendamento online (online_change_min_hours, regra
+      # SEPARADA desta etapa) nunca podem ter sido afetados.
+      - name: "Regressão — Agendamento Online público e cancelamento/reagendamento"
+        continue-on-error: true
+        run: |
+          set +e
+          pytest tests/test_public_booking.py tests/test_public_booking_cancel_reschedule.py tests/test_appointment_routes.py -v > pytest_regression.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_regression.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Lista completa de falhas - regressao agendamento online::$summary"
+            encoded=$(tail -n 150 pytest_regression.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=pytest regressao falhou (exit $code) - ultimas 150 linhas::$encoded"
+          fi
+          exit $code
