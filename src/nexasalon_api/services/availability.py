@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from nexasalon_api.core.exceptions import NotFoundError, ValidationDomainError
 from nexasalon_api.models.organization import Organization
+from nexasalon_api.models.professional import Professional
 from nexasalon_api.repositories import (
     appointment_item_repo,
     branch_repo,
@@ -48,7 +49,21 @@ class AvailabilitySlot:
     end_at: datetime
 
 
-def earliest_public_booking_start(organization: Organization, now: datetime) -> datetime:
+def effective_min_advance_hours(organization: Organization, professional: Professional | None) -> int:
+    """Antecedência mínima EFETIVA (em horas) pra NOVOS agendamentos
+    online — mesmo padrão de herança de `effective_duration_and_price`
+    abaixo: override do profissional (quando não `None`) substitui o
+    padrão da organização; `professional=None` (ex.: "Qualquer
+    profissional" antes de resolver quem atende) sempre usa o padrão da
+    organização."""
+    if professional is not None and professional.online_booking_min_advance_hours_override is not None:
+        return professional.online_booking_min_advance_hours_override
+    return organization.online_booking_min_advance_hours
+
+
+def earliest_public_booking_start(
+    organization: Organization, now: datetime, min_advance_hours: int | None = None
+) -> datetime:
     """"Permitir agendamento para o mesmo dia" (Etapa M, Configurações >
     Agendamento Online > Regras de agendamento) — fonte ÚNICA usada
     tanto pela LISTAGEM de horários (`services/public_booking.py::
@@ -62,12 +77,30 @@ def earliest_public_booking_start(organization: Organization, now: datetime) -> 
     continua aparecendo. `False`: hoje NUNCA aparece, mesmo com
     antecedência mínima pequena — o primeiro instante possível é amanhã
     00:00 no fuso da organização (ainda recortado por
-    `effective_working_windows_utc` como qualquer outro horário)."""
+    `effective_working_windows_utc` como qualquer outro horário).
+
+    `min_advance_hours` — Etapa "Antecedência de agendamento": quando
+    informado (já resolvido pelo chamador via `effective_min_advance_hours`,
+    override do profissional ou padrão da organização), combina com o
+    piso acima por MÁXIMO — só pode tornar o horário mais restritivo,
+    nunca mais permissivo do que a regra histórica já aceitava. `None`
+    (default) preserva todo chamador ainda não adaptado: usa
+    `organization.online_booking_min_advance_hours` (0 = sem piso
+    adicional = comportamento idêntico ao de antes desta coluna
+    existir)."""
     if organization.online_booking_same_day_enabled:
-        return now + timedelta(minutes=organization.online_booking_min_lead_minutes)
-    tz = ZoneInfo(organization.timezone)
-    tomorrow_local_date = (now.astimezone(tz) + timedelta(days=1)).date()
-    return datetime.combine(tomorrow_local_date, time.min, tzinfo=tz).astimezone(timezone_type.utc)
+        floor = now + timedelta(minutes=organization.online_booking_min_lead_minutes)
+    else:
+        tz = ZoneInfo(organization.timezone)
+        tomorrow_local_date = (now.astimezone(tz) + timedelta(days=1)).date()
+        floor = datetime.combine(tomorrow_local_date, time.min, tzinfo=tz).astimezone(timezone_type.utc)
+
+    advance_hours = (
+        organization.online_booking_min_advance_hours if min_advance_hours is None else min_advance_hours
+    )
+    if advance_hours:
+        floor = max(floor, now + timedelta(hours=advance_hours))
+    return floor
 
 
 def effective_timezone(session: Session, organization_id: uuid.UUID, branch_id: uuid.UUID) -> ZoneInfo:

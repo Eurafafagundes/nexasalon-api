@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from nexasalon_api.core.exceptions import NotFoundError
-from nexasalon_api.models.organization import Branch
+from nexasalon_api.models.organization import Branch, Organization
 from nexasalon_api.models.professional import Professional
 from nexasalon_api.models.service import ProfessionalService, Service, ServiceCategory
 from nexasalon_api.repositories import (
@@ -60,7 +60,9 @@ def is_online_booking_eligible(
     return professional.allow_online_booking and service.allow_online_booking
 
 
-def _lead_time_bounds(session: Session, organization_id: uuid.UUID) -> tuple[datetime, datetime]:
+def _lead_time_bounds(
+    organization: Organization, professional: Professional | None = None
+) -> tuple[datetime, datetime]:
     """`earliest_start`/`latest_start` pra `compute_availability`, a
     partir de `Organization.online_booking_min_lead_minutes`/
     `online_booking_max_lead_days` (Etapa K, já existentes) — os MESMOS
@@ -69,10 +71,17 @@ def _lead_time_bounds(session: Session, organization_id: uuid.UUID) -> tuple[dat
     que agora também na LISTAGEM (correção: antes só a confirmação
     respeitava a antecedência, então a listagem oferecia horários que a
     confirmação ia recusar em seguida). `now` em UTC — comparável
-    direto com `AvailabilitySlot.start_at`, que também é UTC-aware."""
-    organization = organization_repo.get(session, organization_id)
+    direto com `AvailabilitySlot.start_at`, que também é UTC-aware.
+
+    `professional` — Etapa "Antecedência de agendamento": recebe a
+    `Organization` já carregada (nunca re-busca) e o `Professional` já
+    em memória do chamador (`get_public_availability` abaixo), pra
+    aplicar o override individual sem nenhuma query extra por
+    profissional. `None` = antecedência mínima é só o padrão da
+    organização (ex.: "Qualquer profissional" ainda sem candidato)."""
     now = datetime.now(timezone.utc)
-    earliest = availability.earliest_public_booking_start(organization, now)
+    advance_hours = availability.effective_min_advance_hours(organization, professional)
+    earliest = availability.earliest_public_booking_start(organization, now, min_advance_hours=advance_hours)
     latest = now + timedelta(days=organization.online_booking_max_lead_days)
     return earliest, latest
 
@@ -189,9 +198,13 @@ def get_public_availability(
     serviço, deduplicados por horário de início — o profissional real só
     é resolvido na confirmação (`services/appointments.py::
     resolve_public_professional_for_slot`)."""
-    earliest_start, latest_start = _lead_time_bounds(session, organization_id)
+    organization = organization_repo.get(session, organization_id)
+    if organization is None:
+        raise NotFoundError("Organização do contexto atual não encontrada.")
 
     if professional_id is not None:
+        professional = professional_repo.get(session, organization_id, professional_id)
+        earliest_start, latest_start = _lead_time_bounds(organization, professional)
         return availability.compute_availability(
             session,
             organization_id,
@@ -205,6 +218,9 @@ def get_public_availability(
 
     merged: dict = {}
     for professional in list_public_professionals(session, organization_id, service_id=service_id):
+        # Bounds POR PROFISSIONAL (override individual) — sem query
+        # extra: `professional` já veio carregado do loop acima.
+        earliest_start, latest_start = _lead_time_bounds(organization, professional)
         for slot in availability.compute_availability(
             session,
             organization_id,

@@ -6,12 +6,13 @@ from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
     Index,
+    Integer,
     SmallInteger,
     String,
     Time,
     UniqueConstraint,
 )
-from sqlalchemy.dialects.postgresql import UUID, TIMESTAMP
+from sqlalchemy.dialects.postgresql import TIMESTAMP, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base, TimestampMixin, UUIDPKMixin
@@ -45,6 +46,11 @@ class Professional(Base, UUIDPKMixin, TimestampMixin):
             unique=True,
             postgresql_where="user_id IS NOT NULL",
         ),
+        CheckConstraint(
+            "online_booking_min_advance_hours_override IS NULL OR "
+            "online_booking_min_advance_hours_override BETWEEN 0 AND 720",
+            name="online_booking_min_advance_hours_override_range",
+        ),
     )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
@@ -76,6 +82,17 @@ class Professional(Base, UUIDPKMixin, TimestampMixin):
         Boolean, nullable=False, server_default="true"
     )  # false = só agendável internamente, não aparece no agendamento público
     display_order: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
+
+    # Etapa "Antecedência de agendamento" — override INDIVIDUAL de
+    # `Organization.online_booking_min_advance_hours`. `NULL` (default,
+    # retrocompatível com todo profissional já cadastrado) = herda o
+    # padrão da organização; qualquer outro valor substitui o padrão
+    # SÓ pra este profissional, sem nunca contornar as demais regras do
+    # estabelecimento (máximo de dias futuros, bloqueios, jornada etc.).
+    # Mesmo padrão de herança já usado por
+    # `ProfessionalService.duration_override_minutes`/`price_override`
+    # (ver `services/availability.py::effective_duration_and_price`).
+    online_booking_min_advance_hours_override: Mapped[int | None] = mapped_column(Integer)
 
     working_hours: Mapped[list["WorkingHours"]] = relationship(back_populates="professional")
 

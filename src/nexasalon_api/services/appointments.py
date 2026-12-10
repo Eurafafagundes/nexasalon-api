@@ -29,6 +29,7 @@ from nexasalon_api.models.enums import (
     OrderStatus,
 )
 from nexasalon_api.models.organization import Organization
+from nexasalon_api.models.professional import Professional
 from nexasalon_api.repositories import (
     appointment_custom_status_repo,
     appointment_item_repo,
@@ -693,25 +694,68 @@ def replace_appointment(
     return _reload(session, organization_id, appointment_id)
 
 
-def _assert_online_booking_lead_time(organization: Organization, start_at: datetime) -> None:
+def _online_booking_lead_time_bounds(
+    organization: Organization, now: datetime, professional: Professional | None
+) -> tuple[datetime, datetime]:
+    advance_hours = availability.effective_min_advance_hours(organization, professional)
+    earliest = availability.earliest_public_booking_start(organization, now, min_advance_hours=advance_hours)
+    latest = now + timedelta(days=organization.online_booking_max_lead_days)
+    return earliest, latest
+
+
+def _assert_online_booking_lead_time(
+    organization: Organization, start_at: datetime, professional: Professional | None = None
+) -> None:
     """"Antecedência mínima"/"antecedência máxima" (Etapa K,
     Configurações > Agendamento Online) — regra de UX/negócio SÓ do
     fluxo público; nunca se aplica a agendamento interno (que continua
     sem nenhuma janela mínima/máxima). A disponibilidade REAL do horário
     (jornada/bloqueio/conflito) continua vindo inteiramente do motor
     existente (`_build_all_item_snapshots` -> `services/availability.py`)
-    — isto aqui só recorta a janela de datas aceita antes de chegar lá."""
+    — isto aqui só recorta a janela de datas aceita antes de chegar lá.
+
+    `professional` — Etapa "Antecedência de agendamento": quando o
+    profissional já foi resolvido (reserva direta, reagendamento),
+    aplica o override individual dele; `None` (ex.: "Qualquer
+    profissional" ainda não resolvido) usa só o padrão da organização —
+    ver `create_public_appointment`/`create_public_appointment_for_customer`,
+    que filtram os candidatos ANTES de chegar aqui nesse caso."""
     now = datetime.now(timezone.utc)
-    earliest = availability.earliest_public_booking_start(organization, now)
+    earliest, latest = _online_booking_lead_time_bounds(organization, now, professional)
     if start_at < earliest:
         raise ValidationDomainError(
             "Este horário está muito próximo — escolha um horário com mais antecedência."
         )
+    if start_at > latest:
+        raise ValidationDomainError(
+            "Este horário está muito distante — escolha uma data mais próxima."
+        )
+
+
+def _assert_within_online_booking_max_lead(organization: Organization, start_at: datetime, now: datetime) -> None:
+    """Checagem de "antecedência máxima" (`online_booking_max_lead_days`)
+    isolada do piso MÍNIMO — este limite nunca varia por profissional,
+    então é checado uma única vez, nunca repetido por candidato no
+    fluxo "Qualquer profissional" (ver chamadores abaixo)."""
     latest = now + timedelta(days=organization.online_booking_max_lead_days)
     if start_at > latest:
         raise ValidationDomainError(
             "Este horário está muito distante — escolha uma data mais próxima."
         )
+
+
+def _professional_meets_online_booking_min_advance(
+    organization: Organization, start_at: datetime, now: datetime, professional: Professional
+) -> bool:
+    """Só o piso MÍNIMO (override individual incluso), sem exceção —
+    usada pra FILTRAR candidatos no fluxo "Qualquer profissional" (ver
+    `create_public_appointment`/`create_public_appointment_for_customer`
+    abaixo). Item explícito: se um profissional não respeita a
+    antecedência mas outro respeita, o horário continua sendo
+    oferecido/confirmado através do segundo, nunca rejeitado à toa."""
+    advance_hours = availability.effective_min_advance_hours(organization, professional)
+    earliest = availability.earliest_public_booking_start(organization, now, min_advance_hours=advance_hours)
+    return start_at >= earliest
 
 
 def _get_or_create_public_client(
@@ -816,6 +860,7 @@ def create_public_appointment(
         if not public_booking.is_online_booking_eligible(professional, service, link):
             raise ValidationDomainError("Este profissional não está disponível para agendamento online.")
         eligible_professional_ids = [professional_id]
+        _assert_online_booking_lead_time(organization, start_at, professional)
     else:
         # "Qualquer profissional": mesma regra CANÔNICA de elegibilidade
         # (`is_online_booking_eligible`) usada em `list_public_professionals`
@@ -824,15 +869,28 @@ def create_public_appointment(
             link.professional_id: link
             for link in professional_service_repo.list_for_service(session, organization_id, service_id)
         }
-        eligible_professional_ids = [
-            p.id
+        eligible_professionals = [
+            p
             for p in professional_repo.list_all(session, organization_id)
             if public_booking.is_online_booking_eligible(p, service, links_by_professional.get(p.id))
         ]
-        if not eligible_professional_ids:
+        if not eligible_professionals:
             raise ValidationDomainError("Nenhum profissional disponível para este serviço no momento.")
+        now = datetime.now(timezone.utc)
+        _assert_within_online_booking_max_lead(organization, start_at, now)
+        # Antecedência MÍNIMA é POR PROFISSIONAL (override individual) —
+        # se um não respeita mas outro respeita, o horário continua
+        # sendo ofertado através do segundo, nunca rejeitado à toa.
+        eligible_professional_ids = [
+            p.id
+            for p in eligible_professionals
+            if _professional_meets_online_booking_min_advance(organization, start_at, now, p)
+        ]
+        if not eligible_professional_ids:
+            raise ValidationDomainError(
+                "Este horário está muito próximo — escolha um horário com mais antecedência."
+            )
 
-    _assert_online_booking_lead_time(organization, start_at)
     # Não reaproveita `_assert_branch_and_client` (valida os dois juntos)
     # porque a cliente ainda não existe neste ponto — só é
     # criada/encontrada mais abaixo, depois da resolução do profissional.
@@ -905,6 +963,7 @@ def create_public_appointment_for_customer(
         if not public_booking.is_online_booking_eligible(professional, service, link):
             raise ValidationDomainError("Este profissional não está disponível para agendamento online.")
         eligible_professional_ids = [professional_id]
+        _assert_online_booking_lead_time(organization, start_at, professional)
     else:
         # Mesma regra CANÔNICA de `create_public_appointment` — nunca uma
         # segunda cópia divergente.
@@ -912,15 +971,25 @@ def create_public_appointment_for_customer(
             link.professional_id: link
             for link in professional_service_repo.list_for_service(session, organization_id, service_id)
         }
-        eligible_professional_ids = [
-            p.id
+        eligible_professionals = [
+            p
             for p in professional_repo.list_all(session, organization_id)
             if public_booking.is_online_booking_eligible(p, service, links_by_professional.get(p.id))
         ]
-        if not eligible_professional_ids:
+        if not eligible_professionals:
             raise ValidationDomainError("Nenhum profissional disponível para este serviço no momento.")
+        now = datetime.now(timezone.utc)
+        _assert_within_online_booking_max_lead(organization, start_at, now)
+        eligible_professional_ids = [
+            p.id
+            for p in eligible_professionals
+            if _professional_meets_online_booking_min_advance(organization, start_at, now, p)
+        ]
+        if not eligible_professional_ids:
+            raise ValidationDomainError(
+                "Este horário está muito próximo — escolha um horário com mais antecedência."
+            )
 
-    _assert_online_booking_lead_time(organization, start_at)
     if not branch_repo.exists(session, organization_id, branch_id):
         raise NotFoundError("Unidade não encontrada.")
 
@@ -1900,7 +1969,12 @@ def reschedule_by_customer(
     # da antecedência do NOVO horário (abaixo), que é a mesma regra que
     # qualquer reserva online nova precisa cumprir.
     assert_online_change_window(organization, item.start_at)
-    _assert_online_booking_lead_time(organization, new_start_at)
+    # Profissional não muda no reagendamento (serviço/profissional/preço
+    # permanecem intactos, ver docstring de `_validate_reschedule_slot`)
+    # — aplica o override individual DELE no novo horário, nunca só o
+    # padrão da organização.
+    professional = professional_repo.get(session, organization_id, item.professional_id)
+    _assert_online_booking_lead_time(organization, new_start_at, professional)
 
     new_end_at = new_start_at + timedelta(minutes=item.duration_minutes)
     _validate_reschedule_slot(

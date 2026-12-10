@@ -145,6 +145,26 @@ class Organization(Base, UUIDPKMixin, TimestampMixin):
     online_reschedule_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
     online_change_min_hours: Mapped[int] = mapped_column(Integer, nullable=False, server_default="24")
 
+    # Etapa "Antecedência de agendamento" — regra INDEPENDENTE de
+    # `online_booking_min_lead_minutes`/`online_booking_same_day_enabled`
+    # acima (que continuam existindo e funcionando exatamente como
+    # antes) e de `online_change_min_hours` (exclusiva de
+    # cancelamento/reagendamento, nunca consultada aqui). Nasce em `0`
+    # (sem antecedência adicional = comportamento IDÊNTICO ao de antes
+    # desta coluna existir, pra toda organização já cadastrada) — ver
+    # `services/availability.py::earliest_public_booking_start`, que
+    # combina esta regra com o piso histórico por MÁXIMO (nunca afrouxa
+    # o que já era aceito, só pode restringir mais). Override por
+    # profissional em `Professional.online_booking_min_advance_hours_override`.
+    online_booking_min_advance_hours: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+
+    __table_args__ = (
+        CheckConstraint(
+            "online_booking_min_advance_hours BETWEEN 0 AND 720",
+            name="online_booking_min_advance_hours_range",
+        ),
+    )
+
     branches: Mapped[list["Branch"]] = relationship(back_populates="organization")
 
 

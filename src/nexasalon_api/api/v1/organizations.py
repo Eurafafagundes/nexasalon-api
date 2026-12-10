@@ -4,12 +4,19 @@ from sqlalchemy.orm import Session
 from nexasalon_api.api.deps import get_current_actor, get_db, require_permission
 from nexasalon_api.core.actor import ActorContext
 from nexasalon_api.core.storage import StorageBackend, get_storage_backend
+from nexasalon_api.schemas.online_booking_advance import (
+    OnlineBookingAdvanceRead,
+    OnlineBookingAdvanceUpdate,
+)
 from nexasalon_api.schemas.organization import (
     BusinessHourRead,
     BusinessHoursReplaceRequest,
     LogoUploadRead,
     OrganizationRead,
     OrganizationUpdate,
+)
+from nexasalon_api.services import (
+    online_booking_advance as online_booking_advance_service,
 )
 from nexasalon_api.services import organizations as organizations_service
 
@@ -109,3 +116,31 @@ def replace_business_hours(
 ) -> list[BusinessHourRead]:
     rows = organizations_service.replace_business_hours(session, actor.organization_id, payload.items)
     return [BusinessHourRead.model_validate(r) for r in rows]
+
+
+@router.get(
+    "/online-booking-advance",
+    response_model=OnlineBookingAdvanceRead,
+    summary="Consultar antecedência mínima do agendamento online (padrão e por profissional)",
+)
+def get_online_booking_advance(
+    session: Session = Depends(get_db), actor: ActorContext = Depends(get_current_actor)
+) -> OnlineBookingAdvanceRead:
+    """Sem `require_permission` — mesmo raciocínio de `get_current_organization`
+    acima: a tela de configurações precisa exibir o estado atual pra
+    qualquer membro autenticado (modo leitura quando `canManage=false`
+    no frontend); a escrita abaixo tem sua própria checagem."""
+    return online_booking_advance_service.get_settings(session, actor.organization_id)
+
+
+@router.put(
+    "/online-booking-advance",
+    response_model=OnlineBookingAdvanceRead,
+    summary="Definir antecedência mínima do agendamento online (padrão e por profissional, em uma única transação)",
+)
+def update_online_booking_advance(
+    payload: OnlineBookingAdvanceUpdate,
+    session: Session = Depends(get_db),
+    actor: ActorContext = Depends(_manage),
+) -> OnlineBookingAdvanceRead:
+    return online_booking_advance_service.update_settings(session, actor.organization_id, payload)
