@@ -170,3 +170,29 @@ implementação nova — distinguir erro novo de baseline pré-existente.
 Para o restante das regras (filosofia de desenvolvimento, estoque,
 comandas, financeiro, comissões, UX, formato do relatório final etc.),
 ver `nexasalon/CLAUDE.md`.
+
+---
+
+## 7. Integridade financeira — competência e fechamento de caixa
+
+Definição completa de cada indicador (Faturamento/Venda, Recebido,
+Movimento de caixa, Faturamento Líquido, Resultado Disponível) e das
+regras de competência de venda/fechamento de caixa: ver
+`INDICADORES_FINANCEIROS.md` (fonte oficial, não duplicar aqui).
+
+Resumo das regras que todo código novo precisa respeitar:
+
+- Competência de venda = `sale_competence_expr()` =
+  `COALESCE(Order.sale_competence_override, Order.created_at)` —
+  nunca `Order.closed_at`. Dashboard e Financeiro/Extrato sempre
+  concordam nessa fonte.
+- Um caixa `OPEN` aberto em dia operacional anterior (`is_register_
+  stale`) bloqueia SÓ pagamento/sangria/suprimento
+  (`purpose="payment"`) — NUNCA criação de comanda, criação de
+  agendamento ou acesso à Agenda.
+- Pagamento, sangria/suprimento e fechamento de caixa travam a linha
+  do `CashRegister` (`SELECT ... FOR UPDATE`) antes de ler/alterar
+  `status`, para nunca aceitar uma movimentação financeira fora do
+  snapshot já congelado de um fechamento concorrente.
+- Comissão usa snapshot histórico quando existir — nunca recalcula
+  histórico com a regra vigente hoje.
