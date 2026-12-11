@@ -2056,6 +2056,10 @@ def get_overview(
         orders_count=_kpi_value(
             KpiKind.COUNT, orders_count_current, orders_count_previous, sparkline=_sparkline("orders_count")
         ),
+        # "Comandas Fechadas" (Fase E, prioridade 5) — indicador próprio
+        # e visível, nunca apenas uma renomeação interna de
+        # "Atendimentos". Sem comparação/sparkline (dado de apoio).
+        closed_orders_count=_orders_count(current),
         repeat_rate=_kpi_value(
             KpiKind.RATE, repeat_rate_current, repeat_rate_previous, sparkline=_sparkline("repeat_rate")
         ),

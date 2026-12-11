@@ -231,14 +231,32 @@ class DashboardKpis(BaseModel):
     #
     # `net_revenue` = `revenue_fee_summary.known_net_revenue` (o MESMO
     # número, aqui só embalado como `KpiValue` com comparação — nunca
-    # uma segunda conta). `orders_count` = comandas FECHADAS no
-    # período ("Atendimentos" no sentido do pedido: venda efetivamente
-    # realizada — nunca `Appointment`, que inclui cancelado/faltou).
+    # uma segunda conta).
+    #
+    # `orders_count` ("Atendimentos") — correção priorizada (Fase E,
+    # prioridade 1): deixou de ser "comandas FECHADAS por competência
+    # de venda" e passou a ser ATENDIMENTOS REALIZADOS (status
+    # finished/paid) pela data EFETIVA do agendamento (`Appointment.
+    # starts_at`), nunca mais a data de fechamento da comanda (que pode
+    # ser dias depois — achado real de auditoria). `closed_orders_count`
+    # abaixo preserva a contagem ANTIGA ("Comandas Fechadas") como
+    # indicador próprio, visível, nunca apenas uma renomeação interna —
+    # as duas populações são conceitualmente diferentes e podem
+    # divergir no mesmo período (ex.: comanda fechada tardiamente).
+    #
     # `repeat_rate` = ver docstring de `_repeat_rate` em
     # `services/dashboard.py` — métrica NOVA e DIFERENTE da retenção-90-
     # dias (`RetentionSummary`, mantida como está, disponível à parte).
     net_revenue: KpiValue
     orders_count: KpiValue
+    # "Comandas Fechadas" (Fase E, prioridade 5 do pedido de auditoria
+    # complementar) — contagem de comandas fechadas por competência de
+    # venda (`_orders_count`, a definição ANTIGA de "Atendimentos"),
+    # exposta como indicador PRÓPRIO e visível (texto secundário no
+    # mesmo card de "Atendimentos" no frontend), nunca escondida/apenas
+    # uma renomeação interna. Sem comparação/sparkline — é um dado de
+    # apoio pro card principal, não um card novo.
+    closed_orders_count: int
     repeat_rate: KpiValue
 
 
