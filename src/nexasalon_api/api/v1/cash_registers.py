@@ -39,9 +39,10 @@ _manage = require_permission("finance.manage")
 _view_for_payment = require_any_permission("finance.view", "payments.register")
 
 
-def _to_detail(summary: cash_register_service.RegisterSummary) -> CashRegisterDetail:
+def _to_detail(session: Session, actor: ActorContext, summary: cash_register_service.RegisterSummary) -> CashRegisterDetail:
+    is_stale = cash_register_service.is_register_stale(session, actor.organization_id, summary.register)
     return CashRegisterDetail(
-        cash_register=CashRegisterRead.from_model(summary.register),
+        cash_register=CashRegisterRead.from_model(summary.register, is_stale=is_stale),
         totals_by_method=[
             PaymentMethodTotal(method=method, total=total, count=count)
             for method, (total, count) in summary.totals_by_method.items()
@@ -56,6 +57,9 @@ def _to_detail(summary: cash_register_service.RegisterSummary) -> CashRegisterDe
         total_entries=summary.total_entries,
         movements=[CashMovementRead.from_model(m) for m in summary.movements],
         payments=[PaymentRead.model_validate(p) for p in summary.payments],
+        pending_orders_count=summary.pending_orders_count,
+        pending_orders_amount_due=summary.pending_orders_amount_due,
+        pending_orders_oldest_competence=summary.pending_orders_oldest_competence,
     )
 
 
@@ -83,7 +87,12 @@ def list_registers(
     registers = cash_register_service.list_registers(
         session, actor, status=status_filter, date_from=date_from, date_to=date_to, opened_by=opened_by
     )
-    return [CashRegisterRead.from_model(r) for r in registers]
+    return [
+        CashRegisterRead.from_model(
+            r, is_stale=cash_register_service.is_register_stale(session, actor.organization_id, r)
+        )
+        for r in registers
+    ]
 
 
 @router.get("/{register_id}", response_model=CashRegisterDetail, summary="Detalhe/resumo de um caixa")
@@ -93,7 +102,7 @@ def get_register(
     actor: ActorContext = Depends(_view),
 ) -> CashRegisterDetail:
     summary = cash_register_service.get_register_summary(session, actor, register_id)
-    return _to_detail(summary)
+    return _to_detail(session, actor, summary)
 
 
 @router.post("/{register_id}/movements", response_model=CashRegisterDetail, summary="Registrar entrada ou despesa")
@@ -110,7 +119,7 @@ def register_movement(
         competence_date=payload.competence_date,
     )
     summary = cash_register_service.get_register_summary(session, actor, register_id)
-    return _to_detail(summary)
+    return _to_detail(session, actor, summary)
 
 
 @router.post("/{register_id}/close", response_model=CashRegisterDetail, summary="Fechar caixa")
@@ -122,4 +131,4 @@ def close_register(
 ) -> CashRegisterDetail:
     cash_register_service.close_register(session, actor, register_id, payload.counted_amount, payload.notes)
     summary = cash_register_service.get_register_summary(session, actor, register_id)
-    return _to_detail(summary)
+    return _to_detail(session, actor, summary)

@@ -137,10 +137,16 @@ class CashRegisterRead(BaseModel):
     difference: Decimal | None
     created_at: datetime
     updated_at: datetime
+    # "Caixa pendente de fechamento" (seção 8) — só `True` quando o
+    # caixa está OPEN e foi aberto num dia operacional anterior ao de
+    # hoje (fuso da unidade) — ver `services/cash_register.py::
+    # is_register_stale`. Sempre `False` em caixas já fechados.
+    is_stale: bool = False
 
     @classmethod
-    def from_model(cls, register: CashRegister) -> "CashRegisterRead":
-        return cls.model_validate(register)
+    def from_model(cls, register: CashRegister, *, is_stale: bool = False) -> "CashRegisterRead":
+        data = cls.model_validate(register)
+        return data.model_copy(update={"is_stale": is_stale})
 
 
 class PaymentMethodTotal(BaseModel):
@@ -172,3 +178,10 @@ class CashRegisterDetail(BaseModel):
     # `register.created_at`/`closed_at` (abertura/fechamento), sem o
     # backend precisar manter uma terceira tabela de "timeline".
     payments: list[PaymentRead]
+    # Prévia de fechamento (seção 9, "comandas pendentes no fechamento
+    # do caixa") — só populado enquanto o caixa está OPEN; zero/None
+    # num caixa já fechado. Nunca bloqueia nada, é só informativo —
+    # ver `services/cash_register.py::pending_orders_preview`.
+    pending_orders_count: int = 0
+    pending_orders_amount_due: Decimal = Decimal("0")
+    pending_orders_oldest_competence: datetime | None = None

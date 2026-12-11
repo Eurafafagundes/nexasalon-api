@@ -108,6 +108,25 @@ def list_closed_for_clients(session: Session, organization_id: uuid.UUID, client
     return list(session.scalars(stmt).all())
 
 
+def list_open_for_branch(session: Session, organization_id: uuid.UUID, branch_id: uuid.UUID) -> list[Order]:
+    """Comandas OPEN desta unidade — usado pela prévia de fechamento do
+    caixa (item "comandas pendentes no fechamento do caixa", seção 9)
+    pra avisar quantidade/valor/data mais antiga ANTES de fechar, sem
+    bloquear o fechamento. `selectinload` de itens/produtos porque o
+    chamador precisa de `order_totals.order_charged_total(order)` pra
+    cada uma (valor pendente de recebimento)."""
+    stmt = (
+        select(Order)
+        .options(selectinload(Order.items), selectinload(Order.product_items))
+        .where(
+            Order.organization_id == organization_id,
+            Order.branch_id == branch_id,
+            Order.status == OrderStatus.OPEN,
+        )
+    )
+    return list(session.scalars(stmt).all())
+
+
 def sum_charged_total_by_client(
     session: Session, organization_id: uuid.UUID, client_ids: list[uuid.UUID]
 ) -> dict[uuid.UUID, Decimal]:
