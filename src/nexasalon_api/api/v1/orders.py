@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from nexasalon_api.api.deps import get_db, require_permission
 from nexasalon_api.core.actor import ActorContext
+from nexasalon_api.core.exceptions import NotFoundError
 from nexasalon_api.models.enums import OrderStatus
 from nexasalon_api.schemas.order import (
     ConsolidatedOrderClose,
@@ -50,6 +51,21 @@ _cancel = require_permission("orders.cancel")
 # pagamento — ver `services/orders.py::reopen_order`.
 _reopen = require_permission("orders.reopen")
 
+
+def _appointment_starts_at(session: Session, actor: ActorContext, appointment_id: uuid.UUID) -> datetime | None:
+    """Seção 4 ("comandas criadas posteriormente ao atendimento") — só
+    pra alimentar o aviso discreto do frontend, NUNCA pra decidir se o
+    ator pode ver a comanda (isso já foi resolvido antes de chegar
+    aqui). `appointments_service.get_appointment` aplica uma checagem de
+    agenda MAIS granular (`agenda_access.can_view_professional`) do que
+    `orders.view`/`orders.manage` — um ator sem escopo de agenda para o
+    profissional do agendamento, mas com acesso à comanda, nunca deve
+    perder a comanda por causa só deste dado informativo."""
+    try:
+        return appointments_service.get_appointment(session, actor, appointment_id).starts_at
+    except NotFoundError:
+        return None
+
 # Produto na comanda reaproveita as MESMAS fronteiras de autorização de
 # serviço na comanda — adicionar/remover produto é "gerenciar a
 # comanda" (`orders.manage`), editar quantidade/preço de uma linha já
@@ -87,11 +103,8 @@ def create_order(
     actor: ActorContext = Depends(_manage),
 ) -> OrderRead:
     order = orders_service.create_order(session, actor, payload.appointment_id)
-    # Seção 4 ("comandas criadas posteriormente ao atendimento") — só
-    # pra alimentar o aviso discreto do frontend; nunca influencia a
-    # criação em si (já concluída na linha acima).
-    appointment = appointments_service.get_appointment(session, actor, order.appointment_id)
-    return OrderRead.from_order(order, appointment_starts_at=appointment.starts_at)
+    starts_at = _appointment_starts_at(session, actor, order.appointment_id)
+    return OrderRead.from_order(order, appointment_starts_at=starts_at)
 
 
 @router.get("/by-appointment/{appointment_id}", response_model=OrderRead | None, summary="Comanda de um agendamento, se existir")
@@ -101,7 +114,10 @@ def get_order_by_appointment(
     actor: ActorContext = Depends(_view),
 ) -> OrderRead | None:
     order = orders_service.get_order_by_appointment(session, actor, appointment_id)
-    return OrderRead.from_order(order) if order is not None else None
+    if order is None:
+        return None
+    starts_at = _appointment_starts_at(session, actor, appointment_id)
+    return OrderRead.from_order(order, appointment_starts_at=starts_at)
 
 
 @router.get("/{order_id}", response_model=OrderRead, summary="Detalhe da comanda (itens, pagamentos, total)")
@@ -111,7 +127,8 @@ def get_order(
     actor: ActorContext = Depends(_view),
 ) -> OrderRead:
     order = orders_service.get_order(session, actor, order_id)
-    return OrderRead.from_order(order)
+    starts_at = _appointment_starts_at(session, actor, order.appointment_id)
+    return OrderRead.from_order(order, appointment_starts_at=starts_at)
 
 
 @router.get(
