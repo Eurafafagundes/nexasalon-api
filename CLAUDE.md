@@ -196,3 +196,76 @@ Resumo das regras que todo código novo precisa respeitar:
   snapshot já congelado de um fechamento concorrente.
 - Comissão usa snapshot histórico quando existir — nunca recalcula
   histórico com a regra vigente hoje.
+
+---
+
+## 8. Homologação visual/funcional via GitHub Actions + Playwright
+
+Padrão ESTABELECIDO (Fase E, "Homologação Final") para validar uma
+mudança full-stack contra um navegador real quando pytest/Vitest
+isolados não bastam — fixado aqui pra não reabrir esta discussão a
+cada rodada.
+
+**Quando usar**: o pedido exige evidência visual (screenshot) e/ou um
+fluxo real pelo navegador (login, cliques, formulários) contra
+backend+frontend rodando de verdade, não só testes de componente/
+unidade.
+
+**Infra permitida** (confirmado nesta máquina: sem Docker, sem WSL,
+`pgserver` já descartado por instabilidade no Windows):
+
+- Postgres descartável SÓ via `services: postgres: image: postgres:16`
+  de um job do GitHub Actions, numa branch isolada (ex.:
+  `ci/homologacao-fase-e`) — nunca os bancos Neon reais (São Paulo dev
+  ou Virginia produção), nunca instalar Postgres/pgserver no Windows
+  local.
+- `alembic upgrade head` roda DENTRO do job, contra esse Postgres
+  efêmero — não é a mesma restrição de "nunca migration automática em
+  produção" (seção 4), é um banco que morre com o job.
+
+**Seed de dados fictícios**: um script Python (ver `scripts/
+seed_homologacao_fase_e.py`) que usa a API HTTP REAL (signup → login →
+branches/professionals/services/clients/appointments/orders/cash-
+registers, mesma sequência já provada em `tests/test_orders_api.py`) —
+nunca INSERT direto simulando o domínio. Só usa SQL direto
+(`psycopg`) para o que a API não permite de propósito: retroagir
+`created_at`/`starts_at` pra simular cenários históricos (caixa de dia
+anterior, comanda criada em outro dia) — mesmo padrão já usado por
+`tests/test_cash_register.py::_make_stale`. CPF fictício de checksum
+válido já padronizado em toda a suíte: `11144477735`.
+
+**Checkout cross-repo**: o workflow vive no `nexasalon-api` e faz
+`actions/checkout` de um SEGUNDO repositório (`Eurafafagundes/
+nexasalon`, também público) numa ref isolada própria (ex.: a mesma
+branch de feature, nunca `main`), em subdiretório `frontend/`. Os dois
+repositórios são públicos — não precisa de token extra pra isso.
+
+**Playwright**: `@playwright/test` + Chromium (`npx playwright install
+--with-deps chromium`), login real feito UMA vez em `global-setup.ts`
+(storageState reaproveitado pelos demais testes) — evita bater no rate
+limit de login (10 tentativas/5min, `core/config.py`). Regras
+financeiras que são mais confiáveis de verificar via resposta JSON da
+própria API (ex.: competência de venda, valor exato de um KPI) usam o
+`request` context do Playwright direto contra o backend, sem depender
+de seletor de UI frágil (calendário, date-picker); o que exige
+navegador de verdade (banners, avisos, bloqueio de formulário,
+responsividade, captura visual) usa `page`.
+
+**Evidência sem precisar de token**: `GET .../actions/artifacts/{id}/
+zip` retorna 401 mesmo em repositório público — o artifact
+(screenshots + `playwright-report/`) fica disponível pro USUÁRIO
+baixar pela UI do Actions, mas o agente não consegue abrir o zip
+sozinho. Por isso cada cenário também vira uma anotação `::notice`/
+`::error` PASS/FAIL (`e2e/report-annotations.js`, lendo o reporter
+`json` do Playwright) — lido via `GET /repos/{owner}/{repo}/check-
+runs/{id}/annotations`, sem autenticação, mesmo padrão já usado pra ler
+resultado de pytest em CI.
+
+**Achado permanente sobre dark mode**: NexaSalon NÃO tem um toggle
+global de tema claro/escuro — é um app de tema único, com UMA seção
+decorativa sempre-escura (hero do Dashboard, `.bg-dashboard-hero`,
+`globals.css`, comentário explícito "não transformar todas as páginas
+em dark"). `tone="dark"|"light"` em `filters-bar.tsx`/`select.tsx` é só
+um prop de estilo pra esses componentes renderizarem sobre esse hero —
+nunca inventar um teste de "alternar dark mode" que não corresponde a
+nenhuma feature real.
