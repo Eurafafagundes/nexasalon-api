@@ -31,10 +31,18 @@ jobs:
           pytest tests/ -v -rA > pytest_fix_branch.log 2>&1
           code=$?
           cat pytest_fix_branch.log
-          summary=$(grep -E "^=+ .* in [0-9.]+s ?=*$" pytest_fix_branch.log | tail -n 1)
-          echo "::notice title=FIX BRANCH - resumo final::$summary"
-          failed=$(grep -E "^FAILED " pytest_fix_branch.log | sed ':a;N;$!ba;s/\n/%0A/g')
-          echo "::error title=FIX BRANCH - testes FAILED::${failed:-(nenhum)}"
+          passed=$(grep -c "^PASSED " pytest_fix_branch.log)
+          failed_count=$(grep -c "^FAILED " pytest_fix_branch.log)
+          skipped_count=$(grep -c "^SKIPPED " pytest_fix_branch.log)
+          error_count=$(grep -c "^ERROR " pytest_fix_branch.log)
+          summary_line=$(grep -E "^=+ .* in [0-9.]+s ?=*$" pytest_fix_branch.log | tail -n 1)
+          echo "::notice title=FIX BRANCH - contagem::passed=$passed failed=$failed_count skipped=$skipped_count error=$error_count | linha final: ${summary_line:-(sem linha final bordada)}"
+          failed=$(grep -E "^FAILED " pytest_fix_branch.log | head -n 30 | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=FIX BRANCH - testes FAILED (ate 30, lista completa no artifact)::${failed:-(nenhum)}"
+          failed_tail=$(grep -E "^FAILED " pytest_fix_branch.log | tail -n +31 | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=FIX BRANCH - testes FAILED (continuacao, 31+)::${failed_tail:-(nenhum)}"
+          error_lines=$(grep -E "^ERROR " pytest_fix_branch.log | head -n 30 | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=FIX BRANCH - testes ERROR (coleta)::${error_lines:-(nenhum)}"
           skipped=$(grep -E "^SKIPPED " pytest_fix_branch.log | sed ':a;N;$!ba;s/\n/%0A/g')
           echo "::warning title=FIX BRANCH - testes SKIPPED::${skipped:-(nenhum)}"
           exit 0
@@ -68,10 +76,18 @@ jobs:
           pytest tests/ -v -rA > pytest_main_baseline.log 2>&1
           code=$?
           cat pytest_main_baseline.log
-          summary=$(grep -E "^=+ .* in [0-9.]+s ?=*$" pytest_main_baseline.log | tail -n 1)
-          echo "::notice title=BASELINE main - resumo final::$summary"
-          failed=$(grep -E "^FAILED " pytest_main_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
-          echo "::error title=BASELINE main - testes FAILED::${failed:-(nenhum)}"
+          passed=$(grep -c "^PASSED " pytest_main_baseline.log)
+          failed_count=$(grep -c "^FAILED " pytest_main_baseline.log)
+          skipped_count=$(grep -c "^SKIPPED " pytest_main_baseline.log)
+          error_count=$(grep -c "^ERROR " pytest_main_baseline.log)
+          summary_line=$(grep -E "^=+ .* in [0-9.]+s ?=*$" pytest_main_baseline.log | tail -n 1)
+          echo "::notice title=BASELINE main - contagem::passed=$passed failed=$failed_count skipped=$skipped_count error=$error_count | linha final: ${summary_line:-(sem linha final bordada)}"
+          failed=$(grep -E "^FAILED " pytest_main_baseline.log | head -n 30 | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=BASELINE main - testes FAILED (ate 30, lista completa no artifact)::${failed:-(nenhum)}"
+          failed_tail=$(grep -E "^FAILED " pytest_main_baseline.log | tail -n +31 | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=BASELINE main - testes FAILED (continuacao, 31+)::${failed_tail:-(nenhum)}"
+          error_lines=$(grep -E "^ERROR " pytest_main_baseline.log | head -n 30 | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=BASELINE main - testes ERROR (coleta)::${error_lines:-(nenhum)}"
           skipped=$(grep -E "^SKIPPED " pytest_main_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
           echo "::warning title=BASELINE main - testes SKIPPED::${skipped:-(nenhum)}"
           exit 0
