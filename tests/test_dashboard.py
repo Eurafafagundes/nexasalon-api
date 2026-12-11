@@ -1895,12 +1895,16 @@ def test_reconciliacao_beneficio_parcial_nao_gera_pendencia_ficticia(org_session
     assert detail.reconciliation.overpaid_amount == Decimal("0")
 
 
-def test_ticket_medio_nao_e_afetado_pelo_beneficio(org_session):
-    """Cenário I — Ticket Médio preserva EXATAMENTE a semântica/valor
-    atual (valor econômico puro, `_revenue`/`_ticket_average`), mesmo
-    numa comanda 100% coberta por Fidelidade — decisão de negócio
-    explícita de NÃO estender a mudança de Faturamento Bruto/Líquido
-    pra este indicador nesta rodada."""
+def test_ticket_medio_comanda_100_porcento_beneficio_nao_conta_no_denominador(org_session):
+    """Correção priorizada (Fase E, prioridade 3) — Ticket Médio agora
+    usa a MESMA base após-benefício do card de Faturamento
+    (`_gross_revenue_after_benefits`), e uma comanda 100% coberta por
+    Fidelidade/Cortesia (receita após benefício = 0) sai do
+    DENOMINADOR também — nunca infla a contagem de "vendas" sem
+    contribuir nada ao numerador. Antes desta correção, esta mesma
+    comanda produzia Ticket Médio = R$130,00 ao lado de um Faturamento
+    de R$0 — inconsistência real de auditoria (numerador e denominador
+    de bases diferentes). Agora os dois cards concordam: R$0 nos dois."""
     session, org_id = org_session
     actor = _actor(session, org_id)
     branch = _branch(session, org_id)
@@ -1920,11 +1924,43 @@ def test_ticket_medio_nao_e_afetado_pelo_beneficio(org_session):
     )
 
     overview = _overview(session, actor)
-    # Ticket Médio = valor econômico (130) / 1 comanda = 130 — nunca 0,
-    # mesmo com Faturamento Bruto (Dashboard) mostrando R$0 pra essa
-    # mesma comanda no card ao lado.
-    assert overview.kpis.ticket_average.value == Decimal("130.00")
+    assert overview.kpis.ticket_average.value == Decimal("0")
     assert overview.kpis.revenue.value == Decimal("0")
+
+
+def test_ticket_medio_exclui_comanda_100_porcento_beneficio_do_denominador_mas_nao_as_demais(org_session):
+    """Mesma correção acima, agora com UMA comanda normal ao lado de uma
+    100% cortesia no mesmo período — prova que só a comanda sem receita
+    após benefício sai do denominador, a outra continua contando
+    normalmente (nunca um "tudo ou nada")."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    branch = _branch(session, org_id)
+    client = _client(session, org_id)
+    prof = _professional(session, org_id, branch.id)
+    cr = _cash_register(session, org_id, branch.id, actor.user_id)
+    service_id = _service(session, org_id).id
+
+    appt = _appointment(session, org_id, branch.id, client.id, prof.id, service_id, start_at=_dt(2026, 8, 5, 9))
+    _closed_order(
+        session, org_id, branch.id, client.id, appt.id, closed_at=_dt(2026, 8, 5, 11),
+        items=[{
+            "service_id": service_id, "professional_id": prof.id, "price": Decimal("130.00"),
+            "benefit_type": BenefitType.LOYALTY, "benefit_amount": Decimal("130.00"),
+        }],
+        payments=[],
+        cash_register_id=None,
+    )
+    _sale(session, org_id, branch.id, client.id, prof.id, service_id, cr.id, closed_at=_dt(2026, 8, 20), price=Decimal("200.00"))
+
+    overview = dashboard_service.get_overview(
+        session, actor, branch_id=None, date_from=_dt(2026, 8, 1, 0), date_to=_dt(2026, 9, 1, 0),
+        compare_from=None, compare_to=None,
+    )
+    # Faturamento após benefício = 0 (cortesia) + 200 (venda normal) = 200.
+    assert overview.kpis.revenue.value == Decimal("200")
+    # Ticket Médio = 200 / 1 comanda (só a que teve receita > 0 após benefício) = 200,00 — nunca 200/2=100,00.
+    assert overview.kpis.ticket_average.value == Decimal("200.00")
 
 
 # ---------------------------------------------------------------------------
