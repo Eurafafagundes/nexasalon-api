@@ -28,15 +28,15 @@ jobs:
       - name: "pytest tests/test_dashboard.py tests/test_dashboard_bi_update.py -v"
         run: |
           set +e
-          pytest tests/test_dashboard.py tests/test_dashboard_bi_update.py -v > pytest_fix_branch.log 2>&1
+          pytest tests/test_dashboard.py tests/test_dashboard_bi_update.py -v -rA > pytest_fix_branch.log 2>&1
           code=$?
           cat pytest_fix_branch.log
-          echo "=== resumo final ==="
-          tail -n 5 pytest_fix_branch.log
-          echo "=== FAILED ==="
-          grep -E "^FAILED " pytest_fix_branch.log || echo "(nenhum)"
-          echo "=== SKIPPED (com motivo) ==="
-          grep -E "^(tests/.*SKIPPED|SKIPPED)" pytest_fix_branch.log || grep -E "s \[" pytest_fix_branch.log || echo "(nenhum)"
+          summary=$(tail -n 1 pytest_fix_branch.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::notice title=FIX BRANCH - resumo final::$summary"
+          failed=$(grep -E "^FAILED " pytest_fix_branch.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=FIX BRANCH - testes FAILED::${failed:-(nenhum)}"
+          skipped=$(grep -E "^SKIPPED " pytest_fix_branch.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::warning title=FIX BRANCH - testes SKIPPED::${skipped:-(nenhum)}"
           exit 0
 
       - uses: actions/upload-artifact@v4
@@ -65,13 +65,15 @@ jobs:
       - name: "pytest tests/test_dashboard.py tests/test_dashboard_bi_update.py -v (origin/main)"
         run: |
           set +e
-          pytest tests/test_dashboard.py tests/test_dashboard_bi_update.py -v > pytest_main_baseline.log 2>&1
+          pytest tests/test_dashboard.py tests/test_dashboard_bi_update.py -v -rA > pytest_main_baseline.log 2>&1
           code=$?
           cat pytest_main_baseline.log
-          echo "=== resumo final ==="
-          tail -n 5 pytest_main_baseline.log
-          echo "=== FAILED ==="
-          grep -E "^FAILED " pytest_main_baseline.log || echo "(nenhum)"
+          summary=$(tail -n 1 pytest_main_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::notice title=BASELINE main - resumo final::$summary"
+          failed=$(grep -E "^FAILED " pytest_main_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=BASELINE main - testes FAILED::${failed:-(nenhum)}"
+          skipped=$(grep -E "^SKIPPED " pytest_main_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::warning title=BASELINE main - testes SKIPPED::${skipped:-(nenhum)}"
           exit 0
 
       - uses: actions/upload-artifact@v4
