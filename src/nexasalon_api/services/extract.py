@@ -148,9 +148,19 @@ def _sale_item_rows(order: Order, client_name: str, branch_name: str) -> list[li
     comanda continua batendo com `order.total` (nem infla nem perde
     faturamento, só muda a granularidade de exibição). A coluna "Item"
     (Serviço/Produto) é o discriminador ESTRUTURADO — nunca inferir o
-    tipo a partir do texto livre da coluna "Serviço/Produto"."""
+    tipo a partir do texto livre da coluna "Serviço/Produto".
+
+    Correção (auditoria "integridade financeira e competência da
+    venda"): a coluna "Data"/"Hora" usava `order.closed_at or
+    order.created_at`, ignorando `sale_competence_override` — uma
+    comanda regularizada manualmente (Data da venda) já entrava no
+    período certo (o filtro de `order_repo.list_for_org` usa
+    `sale_competence_expr()`), mas a LINHA exportada mostrava a data de
+    fechamento, divergindo da própria aba/período em que aparecia.
+    `order_totals.sale_competence` é a fonte canônica (mesma regra,
+    nunca `closed_at`) — ver docstring de `Order.sale_competence_override`."""
     payment_summary = " + ".join(dict.fromkeys(p.method.value for p in order.payments)) or "—"
-    moment = order.closed_at or order.created_at
+    moment = order_totals.sale_competence(order)
     common = [
         moment.date().isoformat(),
         moment.strftime("%H:%M"),
