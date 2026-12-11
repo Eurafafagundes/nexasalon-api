@@ -16,6 +16,29 @@ def get(session: Session, organization_id: uuid.UUID, register_id: uuid.UUID) ->
     return session.scalars(stmt).first()
 
 
+def get_for_update(session: Session, organization_id: uuid.UUID, register_id: uuid.UUID) -> CashRegister | None:
+    """Mesma leitura de `get`, mas com `SELECT ... FOR UPDATE` — serializa
+    contra qualquer outra transação que também trave esta linha (ver
+    `services/cash_register.py::assert_register_open_and_in_org`/
+    `close_register`). Sem isto, duas transações concorrentes liam
+    `status == OPEN` ANTES de qualquer uma commitar: um pagamento podia
+    ser anexado ao caixa (`close_order`) no mesmíssimo instante em que
+    outra transação já tinha lido "aberto" e seguia pro fechamento — o
+    `build_summary` do fechamento ficava congelado ANTES desse pagamento
+    existir, mas o pagamento mesmo assim ficava vinculado a um caixa que,
+    ao comitar, já estava fechado (saldo físico contado nunca inclui
+    esse valor). Travar a linha faz a segunda transação esperar a
+    primeira comitar e reler o estado JÁ atualizado, eliminando a
+    corrida (achado da auditoria "fechamento diário obrigatório do
+    caixa", cenário "pagamento simultâneo com fechamento de caixa")."""
+    stmt = (
+        select(CashRegister)
+        .where(CashRegister.id == register_id, CashRegister.organization_id == organization_id)
+        .with_for_update()
+    )
+    return session.scalars(stmt).first()
+
+
 def list_by_ids(
     session: Session, organization_id: uuid.UUID, register_ids: set[uuid.UUID]
 ) -> list[CashRegister]:

@@ -502,3 +502,118 @@ def test_entrada_tambem_aceita_data_informada_mesmo_mecanismo_da_despesa(org_ses
 
     summary = cash_register.get_register_summary(session, actor, register.id)
     assert cash_register.movement_competence(summary.movements[0]).date() == past_date
+
+
+# ---------------------------------------------------------------------
+# "Caixa pendente de fechamento" — `is_register_stale` (seção 8) e
+# prévia de comandas pendentes no fechamento — `pending_orders_preview`
+# (seção 9)
+# ---------------------------------------------------------------------
+
+
+def _make_stale(session, register_id):
+    session.execute(
+        text("UPDATE cash_registers SET created_at = created_at - interval '2 days' WHERE id = :id"),
+        {"id": register_id},
+    )
+    session.flush()
+    session.expire_all()
+
+
+def _finished_appointment_order(session, org_id, actor, branch_id, *, price=Decimal("100.00")):
+    """Comanda ABERTA (sem fechar) de um agendamento concluído — usada
+    tanto pra "comandas pendentes no fechamento" quanto pro aviso de
+    atendimento retroativo."""
+    from nexasalon_api.models.appointment import Appointment, AppointmentItem
+    from nexasalon_api.models.client import Client
+    from nexasalon_api.models.enums import AppointmentSource, AppointmentStatus
+    from nexasalon_api.models.professional import Professional
+    from nexasalon_api.models.service import Service
+    from nexasalon_api.services import orders
+
+    client = Client(organization_id=org_id, name="Cliente")
+    prof = Professional(organization_id=org_id, branch_id=branch_id, name="Profissional")
+    session.add_all([client, prof])
+    session.flush()
+    service = Service(organization_id=org_id, name="Corte", default_duration_minutes=60, default_price=price)
+    session.add(service)
+    session.flush()
+    appt = Appointment(
+        organization_id=org_id, branch_id=branch_id, client_id=client.id, source=AppointmentSource.INTERNAL,
+        status=AppointmentStatus.FINISHED,
+    )
+    session.add(appt)
+    session.flush()
+    session.add(
+        AppointmentItem(
+            organization_id=org_id, appointment_id=appt.id, professional_id=prof.id, service_id=service.id,
+            start_at=datetime.now(timezone.utc), end_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            duration_minutes=60, price=price,
+        )
+    )
+    session.flush()
+    return orders.create_order(session, actor, appt.id)
+
+
+def test_is_register_stale_true_so_para_caixa_aberto_de_dia_anterior(org_session):
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    branch = _branch(session, org_id)
+
+    today_register = cash_register.open_register(session, actor, branch, Decimal("0"), None)
+    assert cash_register.is_register_stale(session, org_id, today_register) is False
+
+    other_branch = _branch(session, org_id)
+    stale_register = cash_register.open_register(session, actor, other_branch, Decimal("0"), None)
+    _make_stale(session, stale_register.id)
+    session.refresh(stale_register)
+    assert cash_register.is_register_stale(session, org_id, stale_register) is True
+
+    cash_register.close_register(session, actor, stale_register.id, None, None)
+    closed = cash_register.get_register(session, actor, stale_register.id)
+    assert cash_register.is_register_stale(session, org_id, closed) is False
+
+
+def test_pending_orders_preview_soma_valor_devido_e_acha_a_competencia_mais_antiga(org_session):
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    branch = _branch(session, org_id)
+    register = cash_register.open_register(session, actor, branch, Decimal("0"), None)
+
+    order1 = _finished_appointment_order(session, org_id, actor, branch, price=Decimal("100.00"))
+    _finished_appointment_order(session, org_id, actor, branch, price=Decimal("50.00"))
+    session.execute(
+        text("UPDATE orders SET created_at = created_at - interval '3 days' WHERE id = :id"),
+        {"id": order1.id},
+    )
+    session.flush()
+    session.expire_all()
+
+    preview = cash_register.pending_orders_preview(session, org_id, branch)
+    assert preview.count == 2
+    assert preview.amount_due_total == Decimal("150.00")
+    assert preview.oldest_competence is not None
+    assert preview.oldest_competence.date() == (datetime.now(timezone.utc) - timedelta(days=3)).date()
+
+    # O fechamento NUNCA bloqueia por causa das comandas pendentes — só
+    # regista a ciência na auditoria (seção 9, "nunca força fechar
+    # todas as comandas").
+    cash_register.close_register(session, actor, register.id, None, None)
+    from nexasalon_api.repositories import audit_log_repo
+
+    logs = audit_log_repo.list_for_entity(session, org_id, entity_type="cash_register", entity_id=register.id)
+    close_log = next(log for log in logs if log.new_values.get("change_type") == "close_register")
+    assert close_log.new_values["pending_orders_acknowledged"] == "true"
+    assert close_log.new_values["pending_orders_count"] == "2"
+
+
+def test_pending_orders_preview_zero_quando_nao_ha_comanda_aberta(org_session):
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    branch = _branch(session, org_id)
+    cash_register.open_register(session, actor, branch, Decimal("0"), None)
+
+    preview = cash_register.pending_orders_preview(session, org_id, branch)
+    assert preview.count == 0
+    assert preview.amount_due_total == Decimal("0")
+    assert preview.oldest_competence is None
