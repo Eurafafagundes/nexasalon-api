@@ -570,3 +570,90 @@ def test_isolamento_multi_tenant_no_cadastro_de_cliente_via_nivel_2(client_as, o
     lookup_resp = editor_b.get("/api/v1/clients/lookup", params={"search": "Só da Org A via Comanda"})
     assert lookup_resp.status_code == 200, lookup_resp.text
     assert all(item["id"] != created["id"] for item in lookup_resp.json())
+
+
+# ---------------------------------------------------------------------
+# `appointment_starts_at` (seção 4, "comanda criada posteriormente ao
+# atendimento") — aviso discreto do frontend
+# ---------------------------------------------------------------------
+
+
+def test_appointment_starts_at_exposto_na_criacao_e_nas_duas_leituras(client_as, org_a_actor):
+    c = client_as(org_a_actor)
+    branch = c.post("/api/v1/branches", json={"name": "Matriz", "slug": f"matriz-{uuid.uuid4().hex[:6]}"}).json()
+    professional = c.post("/api/v1/professionals", json={"name": "Ianka"}).json()
+    service = c.post(
+        "/api/v1/services", json={"name": "Corte", "default_duration_minutes": 60, "default_price": "100.00"}
+    ).json()
+    c.put(f"/api/v1/professionals/{professional['id']}/services", json={"items": [{"service_id": service["id"]}]})
+    c.put(
+        f"/api/v1/professionals/{professional['id']}/working-hours",
+        json={"items": [{"weekday": 4, "start_time": "09:00:00", "end_time": "20:00:00"}]},
+    )
+    client_id = c.post("/api/v1/clients", json={"name": "Cliente"}).json()["id"]
+    appt = c.post(
+        "/api/v1/appointments",
+        json={
+            "branch_id": branch["id"], "client_id": client_id,
+            "items": [{"professional_id": professional["id"], "service_id": service["id"], "start_at": _START_A}],
+        },
+    ).json()
+    _open_register_for(c, branch["id"])
+
+    created = c.post("/api/v1/orders", json={"appointment_id": appt["id"]}).json()
+    assert created["appointment_starts_at"] == appt["items"][0]["start_at"]
+
+    by_id = c.get(f"/api/v1/orders/{created['id']}").json()
+    assert by_id["appointment_starts_at"] == created["appointment_starts_at"]
+
+    by_appt = c.get(f"/api/v1/orders/by-appointment/{appt['id']}").json()
+    assert by_appt["appointment_starts_at"] == created["appointment_starts_at"]
+
+
+def test_appointment_starts_at_nunca_derruba_a_comanda_quando_ator_nao_ve_a_agenda_do_profissional(
+    client_as, org_a_actor
+):
+    """Achado real desta auditoria: `appointments_service.get_appointment`
+    aplica uma checagem de agenda MAIS granular
+    (`agenda_access.can_view_professional`) do que `orders.view`/
+    `orders.manage` — sem a correção (`_appointment_starts_at` nunca
+    deixa essa checagem derrubar a resposta), um ator com escopo de
+    agenda SELECTED vazio (nenhum profissional liberado) receberia 404
+    na própria comanda só por causa deste dado informativo."""
+    owner = client_as(org_a_actor)
+    branch = owner.post("/api/v1/branches", json={"name": "Matriz", "slug": f"matriz-{uuid.uuid4().hex[:6]}"}).json()
+    professional = owner.post("/api/v1/professionals", json={"name": "Ianka"}).json()
+    service = owner.post(
+        "/api/v1/services", json={"name": "Corte", "default_duration_minutes": 60, "default_price": "100.00"}
+    ).json()
+    owner.put(f"/api/v1/professionals/{professional['id']}/services", json={"items": [{"service_id": service["id"]}]})
+    owner.put(
+        f"/api/v1/professionals/{professional['id']}/working-hours",
+        json={"items": [{"weekday": 4, "start_time": "09:00:00", "end_time": "20:00:00"}]},
+    )
+    client_id = owner.post("/api/v1/clients", json={"name": "Cliente"}).json()["id"]
+    appt = owner.post(
+        "/api/v1/appointments",
+        json={
+            "branch_id": branch["id"], "client_id": client_id,
+            "items": [{"professional_id": professional["id"], "service_id": service["id"], "start_at": _START_A}],
+        },
+    ).json()
+    _open_register_for(owner, branch["id"])
+    created = owner.post("/api/v1/orders", json={"appointment_id": appt["id"]}).json()
+
+    restricted = _restricted_actor(org_a_actor, permissions={"orders.view"})
+    restricted = ActorContext(
+        organization_id=restricted.organization_id, user_id=restricted.user_id,
+        membership_id=restricted.membership_id, role_id=restricted.role_id, role_name=restricted.role_name,
+        permissions=restricted.permissions, agenda_viewable_professional_ids=frozenset(),
+    )
+    c = client_as(restricted)
+
+    resp = c.get(f"/api/v1/orders/{created['id']}")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["appointment_starts_at"] is None
+
+    resp_by_appt = c.get(f"/api/v1/orders/by-appointment/{appt['id']}")
+    assert resp_by_appt.status_code == 200, resp_by_appt.text
+    assert resp_by_appt.json()["appointment_starts_at"] is None
