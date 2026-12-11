@@ -23,6 +23,7 @@ from nexasalon_api.schemas.order import (
     OrderRelatedRead,
     OrderReopen,
 )
+from nexasalon_api.services import appointments as appointments_service
 from nexasalon_api.services import orders as orders_service
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -86,7 +87,11 @@ def create_order(
     actor: ActorContext = Depends(_manage),
 ) -> OrderRead:
     order = orders_service.create_order(session, actor, payload.appointment_id)
-    return OrderRead.from_order(order)
+    # Seção 4 ("comandas criadas posteriormente ao atendimento") — só
+    # pra alimentar o aviso discreto do frontend; nunca influencia a
+    # criação em si (já concluída na linha acima).
+    appointment = appointments_service.get_appointment(session, actor, order.appointment_id)
+    return OrderRead.from_order(order, appointment_starts_at=appointment.starts_at)
 
 
 @router.get("/by-appointment/{appointment_id}", response_model=OrderRead | None, summary="Comanda de um agendamento, se existir")
