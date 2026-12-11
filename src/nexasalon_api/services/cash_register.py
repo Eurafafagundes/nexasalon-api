@@ -38,10 +38,12 @@ from nexasalon_api.repositories import (
     cash_register_repo,
     financial_category_repo,
     fixed_expense_repo,
+    order_repo,
     payment_repo,
     user_repo,
 )
 from nexasalon_api.services import cash_register_config as cash_register_config_service
+from nexasalon_api.services import order_totals
 from nexasalon_api.services.availability import effective_timezone
 
 
@@ -80,19 +82,38 @@ def movement_competence(movement: CashMovement) -> datetime:
     return movement.competence_override or movement.created_at
 
 
+def _is_stale(register: CashRegister, tz: ZoneInfo) -> bool:
+    """Um caixa é "de dia anterior" quando sua ABERTURA aconteceu num
+    dia operacional anterior a hoje, no fuso efetivo da organização/
+    unidade (nunca UTC puro). Fonte única pra `_stale_open_register`
+    (varre os caixas abertos da unidade) e `register_movement`
+    (já tem o caixa específico carregado, não precisa varrer nada)."""
+    today = _operational_date(datetime.now(timezone.utc), tz)
+    return _operational_date(register.created_at, tz) < today
+
+
+def is_register_stale(session: Session, organization_id: uuid.UUID, register: CashRegister) -> bool:
+    """Wrapper PÚBLICO de `_is_stale` pra consumo da API (seção 8 —
+    "aviso de caixa pendente"): o frontend precisa saber, por caixa,
+    se ele já é "de dia anterior" SEM reimplementar a comparação de
+    fuso horário em JS. `False` pra qualquer caixa fechado ou sem
+    `branch_id` (legado) — nada "pendente" nesses dois casos."""
+    if register.status != CashRegisterStatus.OPEN or register.branch_id is None:
+        return False
+    tz = effective_timezone(session, organization_id, register.branch_id)
+    return _is_stale(register, tz)
+
+
 def _stale_open_register(
     session: Session, organization_id: uuid.UUID, branch_id: uuid.UUID, tz: ZoneInfo
 ) -> CashRegister | None:
     """Caixa aberto desta unidade cuja ABERTURA aconteceu num dia
-    operacional anterior a hoje (dia calculado no fuso efetivo da
-    organização/unidade — `effective_timezone` — nunca em UTC puro).
-    Usado tanto por `open_register` (item "exigir fechamento do caixa
-    anterior antes de abrir o de hoje") quanto por
-    `assert_operational_prerequisites` (item "bloquear operações se
-    existir caixa aberto de dia anterior")."""
-    today = _operational_date(datetime.now(timezone.utc), tz)
+    operacional anterior a hoje. Usado tanto por `open_register` (item
+    "exigir fechamento do caixa anterior antes de abrir o de hoje")
+    quanto por `assert_operational_prerequisites` (item "bloquear
+    pagamento se existir caixa aberto de dia anterior")."""
     for register in cash_register_repo.list_open(session, organization_id):
-        if register.branch_id == branch_id and _operational_date(register.created_at, tz) < today:
+        if register.branch_id == branch_id and _is_stale(register, tz):
             return register
     return None
 
@@ -139,11 +160,22 @@ def assert_operational_prerequisites(
     """Reaproveitado por `services/orders.py::create_order`/`close_order`
     e `services/appointments.py::create_appointment` (Etapa H,
     `Financeiro > Caixa > Configurações do Caixa`). Nunca fecha nada
-    sozinho — só barra a operação com uma mensagem acionável."""
-    config = cash_register_config_service.get_effective_config(session, actor.organization_id)
-    tz = effective_timezone(session, actor.organization_id, branch_id)
+    sozinho — só barra a operação com uma mensagem acionável.
 
-    if config.block_if_previous_day_open:
+    Correção (auditoria "fechamento diário obrigatório do caixa",
+    seção 7 — "bloqueio exclusivamente financeiro"): o bloqueio de
+    caixa de dia anterior (`block_if_previous_day_open`) ANTES rodava
+    pra qualquer `purpose`, inclusive "order" (criar comanda) e
+    "appointment" (criar agendamento) — bloqueando Agenda/Comandas por
+    um problema que é só do Caixa, o que o pedido de negócio proíbe
+    explicitamente ("Preserve: criação e edição de agendamentos;
+    criação de comandas"). Só `purpose="payment"` (receber pagamento —
+    fechamento de comanda com recebimento, registro de pagamento) é
+    verdadeiramente financeiro o bastante pra justificar o bloqueio."""
+    config = cash_register_config_service.get_effective_config(session, actor.organization_id)
+
+    if purpose == "payment" and config.block_if_previous_day_open:
+        tz = effective_timezone(session, actor.organization_id, branch_id)
         stale = _stale_open_register(session, actor.organization_id, branch_id, tz)
         if stale is not None:
             raise ConflictError(_previous_day_open_message(stale, tz))
@@ -269,6 +301,18 @@ def register_movement(
     if register.status != CashRegisterStatus.OPEN:
         raise ValidationDomainError("Só é possível registrar entrada/despesa em um caixa aberto.")
 
+    # Correção (auditoria "fechamento diário obrigatório do caixa",
+    # seção 7 — sangria/suprimento também são "bloqueio exclusivamente
+    # financeiro"): ANTES desta correção, só `open_register` e
+    # `assert_operational_prerequisites` (purpose="payment") checavam
+    # caixa de dia anterior — uma sangria/suprimento num caixa já
+    # stale passava direto, sem nenhum aviso.
+    config = cash_register_config_service.get_effective_config(session, actor.organization_id)
+    if config.block_if_previous_day_open:
+        tz = effective_timezone(session, actor.organization_id, register.branch_id)
+        if _is_stale(register, tz):
+            raise ConflictError(_previous_day_open_message(register, tz))
+
     # "Data da despesa" — mesmo padrão de `Order.sale_competence_override`
     # (`services/orders.py::close_order`): combina a data escolhida com
     # MEIO-DIA local da unidade (nunca meia-noite, nunca UTC puro) —
@@ -381,6 +425,40 @@ class RegisterSummary:
     total_entries: Decimal = Decimal("0")
     movements: list[CashMovement] = field(default_factory=list)
     payments: list = field(default_factory=list)
+    # Prévia de fechamento (seção 9, "comandas pendentes no fechamento
+    # do caixa") — NUNCA bloqueia, só informa. Ver `pending_orders_preview`.
+    pending_orders_count: int = 0
+    pending_orders_amount_due: Decimal = Decimal("0")
+    pending_orders_oldest_competence: datetime | None = None
+
+
+@dataclass
+class PendingOrdersPreview:
+    count: int = 0
+    amount_due_total: Decimal = Decimal("0")
+    oldest_competence: datetime | None = None
+
+
+def pending_orders_preview(session: Session, organization_id: uuid.UUID, branch_id: uuid.UUID) -> PendingOrdersPreview:
+    """Comandas OPEN desta unidade, pra avisar ANTES do fechamento do
+    caixa — quantidade, valor ainda a receber (`order_charged_total`,
+    pós-benefício, igual ao que `close_order` cobraria) e a competência
+    mais antiga entre elas (`order_totals.sale_competence`, nunca
+    `closed_at`/`created_at` cru). Deliberadamente NÃO distingue
+    "comanda vai ficar pendente por engano" de "cliente vai pagar
+    depois" (seção 9: "não considere automaticamente... como dívida")
+    — é só um número informativo, a decisão de prosseguir é sempre do
+    responsável pelo fechamento."""
+    orders = order_repo.list_open_for_branch(session, organization_id, branch_id)
+    if not orders:
+        return PendingOrdersPreview()
+    amounts = [order_totals.order_charged_total(o) for o in orders]
+    competences = [order_totals.sale_competence(o) for o in orders]
+    return PendingOrdersPreview(
+        count=len(orders),
+        amount_due_total=sum(amounts, Decimal("0")),
+        oldest_competence=min(competences),
+    )
 
 
 def build_summary(session: Session, organization_id: uuid.UUID, register: CashRegister) -> RegisterSummary:
@@ -444,6 +522,15 @@ def build_summary(session: Session, organization_id: uuid.UUID, register: CashRe
     orders_count = len(order_ids)
     average_ticket = (total_revenue / orders_count) if orders_count else Decimal("0")
 
+    # Prévia de fechamento (seção 9) — só calculada quando o caixa ainda
+    # está aberto E tem unidade definida (caixa legado sem `branch_id`
+    # não tem "comandas desta unidade" pra avisar).
+    pending = (
+        pending_orders_preview(session, organization_id, register.branch_id)
+        if register.status == CashRegisterStatus.OPEN and register.branch_id is not None
+        else PendingOrdersPreview()
+    )
+
     return RegisterSummary(
         register=register,
         totals_by_method=totals_by_method,
@@ -459,6 +546,9 @@ def build_summary(session: Session, organization_id: uuid.UUID, register: CashRe
         total_entries=total_revenue + supplies_total,
         movements=movements,
         payments=payments,
+        pending_orders_count=pending.count,
+        pending_orders_amount_due=pending.amount_due_total,
+        pending_orders_oldest_competence=pending.oldest_competence,
     )
 
 
@@ -498,6 +588,24 @@ def close_register(
     register.difference = (counted_amount - summary.expected_cash_balance) if counted_amount is not None else None
     session.flush()
 
+    close_values = {
+        "status": "closed",
+        "change_type": "close_register",
+        "expected_amount": str(summary.expected_cash_balance),
+        "counted_amount": str(counted_amount) if counted_amount is not None else None,
+        "difference": str(register.difference) if register.difference is not None else None,
+    }
+    # Seção 9 ("comandas pendentes no fechamento do caixa") — nunca
+    # bloqueia o fechamento, mas o próprio ato de fechar COM comandas
+    # ainda abertas é a "ciência de pendências" que o pedido exige
+    # registrar na auditoria — calculado a partir do MESMO `summary`
+    # já obtido acima (register ainda OPEN nesse momento), sem query
+    # duplicada.
+    if summary.pending_orders_count > 0:
+        close_values["pending_orders_acknowledged"] = "true"
+        close_values["pending_orders_count"] = str(summary.pending_orders_count)
+        close_values["pending_orders_amount_due"] = str(summary.pending_orders_amount_due)
+
     audit_log_repo.create(
         session,
         organization_id=actor.organization_id,
@@ -506,12 +614,6 @@ def close_register(
         entity_id=register.id,
         action=AuditAction.UPDATE,
         old_values={"status": "open"},
-        new_values={
-            "status": "closed",
-            "change_type": "close_register",
-            "expected_amount": str(summary.expected_cash_balance),
-            "counted_amount": str(counted_amount) if counted_amount is not None else None,
-            "difference": str(register.difference) if register.difference is not None else None,
-        },
+        new_values=close_values,
     )
     return _reload(session, actor.organization_id, register_id)
