@@ -1,0 +1,82 @@
+name: Validação — Competência financeira e fechamento diário do caixa
+
+# Só dispara nesta branch exclusiva de validação -- nunca em main, nunca
+# em push normal de outra branch. NÃO aciona deploy no Render nem na
+# Vercel (nenhuma das duas plataformas observa esta branch).
+on:
+  push:
+    branches:
+      - ci/competencia-financeira-validation
+  workflow_dispatch: {}
+
+jobs:
+  full-suite-fix-branch:
+    name: Suite completa na branch de correcao (numeros reais)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "Instalar dependências"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: "pytest tests/ -v"
+        run: |
+          set +e
+          pytest tests/ -v -rA > pytest_fix_branch.log 2>&1
+          code=$?
+          cat pytest_fix_branch.log
+          summary=$(grep -E "^=+ .* in [0-9.]+s ?=*$" pytest_fix_branch.log | tail -n 1)
+          echo "::notice title=FIX BRANCH - resumo final::$summary"
+          failed=$(grep -E "^FAILED " pytest_fix_branch.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=FIX BRANCH - testes FAILED::${failed:-(nenhum)}"
+          skipped=$(grep -E "^SKIPPED " pytest_fix_branch.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::warning title=FIX BRANCH - testes SKIPPED::${skipped:-(nenhum)}"
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pytest-fix-branch-log
+          path: pytest_fix_branch.log
+
+  full-suite-baseline-main:
+    name: Mesma suite em origin/main (baseline limpa, sem a correcao)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "Instalar dependências"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: "pytest tests/ -v (origin/main)"
+        run: |
+          set +e
+          pytest tests/ -v -rA > pytest_main_baseline.log 2>&1
+          code=$?
+          cat pytest_main_baseline.log
+          summary=$(grep -E "^=+ .* in [0-9.]+s ?=*$" pytest_main_baseline.log | tail -n 1)
+          echo "::notice title=BASELINE main - resumo final::$summary"
+          failed=$(grep -E "^FAILED " pytest_main_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=BASELINE main - testes FAILED::${failed:-(nenhum)}"
+          skipped=$(grep -E "^SKIPPED " pytest_main_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::warning title=BASELINE main - testes SKIPPED::${skipped:-(nenhum)}"
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pytest-main-baseline-log
+          path: pytest_main_baseline.log
