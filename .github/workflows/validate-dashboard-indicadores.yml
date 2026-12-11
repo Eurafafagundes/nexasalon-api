@@ -31,7 +31,7 @@ jobs:
           pytest tests/test_dashboard.py tests/test_dashboard_bi_update.py -v -rA > pytest_fix_branch.log 2>&1
           code=$?
           cat pytest_fix_branch.log
-          summary=$(tail -n 1 pytest_fix_branch.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          summary=$(grep -E "passed|failed|error" pytest_fix_branch.log | tail -n 1)
           echo "::notice title=FIX BRANCH - resumo final::$summary"
           failed=$(grep -E "^FAILED " pytest_fix_branch.log | sed ':a;N;$!ba;s/\n/%0A/g')
           echo "::error title=FIX BRANCH - testes FAILED::${failed:-(nenhum)}"
@@ -68,7 +68,7 @@ jobs:
           pytest tests/test_dashboard.py tests/test_dashboard_bi_update.py -v -rA > pytest_main_baseline.log 2>&1
           code=$?
           cat pytest_main_baseline.log
-          summary=$(tail -n 1 pytest_main_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
+          summary=$(grep -E "passed|failed|error" pytest_main_baseline.log | tail -n 1)
           echo "::notice title=BASELINE main - resumo final::$summary"
           failed=$(grep -E "^FAILED " pytest_main_baseline.log | sed ':a;N;$!ba;s/\n/%0A/g')
           echo "::error title=BASELINE main - testes FAILED::${failed:-(nenhum)}"
