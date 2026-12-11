@@ -182,11 +182,16 @@ def _sale(
 
 
 # ---------------------------------------------------------------------
-# Atendimentos (orders_count) — comandas fechadas, NUNCA Appointment
+# Atendimentos (orders_count) — correção priorizada (Fase E, prioridade
+# 1): passa a contar ATENDIMENTOS REALIZADOS (status FINISHED/PAID) na
+# data EFETIVA do atendimento (`Appointment.starts_at`), nunca mais
+# comandas fechadas por competência de venda. Testes abaixo substituem
+# a versão anterior (que documentava a definição antiga, hoje
+# corrigida) — ver `services/dashboard.py::_realized_appointments_count`.
 # ---------------------------------------------------------------------
 
 
-def test_atendimentos_conta_comandas_fechadas_nao_agendamentos(org_session):
+def test_atendimentos_conta_realizados_por_data_efetiva_incluindo_sem_comanda(org_session):
     session, org_id = org_session
     actor = _actor(session, org_id)
     branch = _branch(session, org_id)
@@ -195,8 +200,34 @@ def test_atendimentos_conta_comandas_fechadas_nao_agendamentos(org_session):
     svc = _service(session, org_id)
     cr = _cash_register(session, org_id, branch.id, actor.user_id)
 
-    # Um agendamento SEM comanda (nunca vendeu) não conta pra "Atendimentos".
-    _appointment(session, org_id, branch.id, client.id, prof.id, svc.id, start_at=_dt(2026, 8, 10))
+    # Agendamento ainda não realizado (confirmado, mas não aconteceu
+    # ainda) — nunca conta pra "Atendimentos", mas conta pra
+    # "Agendamentos" (métrica legada, inalterada).
+    nao_realizado = Appointment(organization_id=org_id, branch_id=branch.id, client_id=client.id, status=AppointmentStatus.CONFIRMED)
+    session.add(nao_realizado)
+    session.flush()
+    session.add(AppointmentItem(
+        organization_id=org_id, appointment_id=nao_realizado.id, service_id=svc.id, professional_id=prof.id,
+        start_at=_dt(2026, 8, 9), end_at=_dt(2026, 8, 9, 11), duration_minutes=60, price=Decimal("100.00"),
+    ))
+    session.flush()
+
+    # "Atendimento sem Comanda" — agendamento chega a FINISHED sem
+    # NENHUMA Order vinculada (ex.: avaliação gratuita, visita que
+    # nunca gerou venda). O Faturamento/comandas-fechadas nunca veriam
+    # este caso; "Atendimentos" agora conta, porque a visita realmente
+    # aconteceu.
+    sem_comanda = Appointment(organization_id=org_id, branch_id=branch.id, client_id=client.id, status=AppointmentStatus.FINISHED)
+    session.add(sem_comanda)
+    session.flush()
+    session.add(AppointmentItem(
+        organization_id=org_id, appointment_id=sem_comanda.id, service_id=svc.id, professional_id=prof.id,
+        start_at=_dt(2026, 8, 10), end_at=_dt(2026, 8, 10, 11), duration_minutes=60, price=Decimal("0"),
+    ))
+    session.flush()
+
+    # Duas vendas normais (appointment PAID via `_sale`, ver helper
+    # local deste arquivo) — contam normalmente.
     _sale(session, org_id, branch.id, client.id, prof.id, svc.id, cr.id, closed_at=_dt(2026, 8, 11))
     _sale(session, org_id, branch.id, client.id, prof.id, svc.id, cr.id, closed_at=_dt(2026, 8, 12))
 
@@ -204,11 +235,76 @@ def test_atendimentos_conta_comandas_fechadas_nao_agendamentos(org_session):
         session, actor, branch_id=None, date_from=_dt(2026, 8, 1), date_to=_dt(2026, 9, 1),
         compare_from=None, compare_to=None,
     )
-    assert overview.kpis.orders_count.value == Decimal("2")
+    # Realizados = sem_comanda (FINISHED) + 2 vendas (PAID) = 3 — nunca
+    # inclui o CONFIRMED (ainda não aconteceu).
+    assert overview.kpis.orders_count.value == Decimal("3")
     # "Agendamentos" (métrica antiga, mantida no contrato) continua
-    # contando os 3 (2 vendidos + 1 que nunca virou venda) — prova de
-    # que as duas métricas realmente medem coisas diferentes.
-    assert overview.kpis.appointments_count.value == Decimal("3")
+    # contando os 4 (todo mundo, inclusive o que nunca aconteceu) —
+    # prova de que as duas métricas realmente medem coisas diferentes.
+    assert overview.kpis.appointments_count.value == Decimal("4")
+
+
+def test_atendimentos_usa_data_do_agendamento_nunca_a_data_de_fechamento_tardio_da_comanda(org_session):
+    """Achado real de auditoria (org `ingridmegahair`, 10/12/2026): uma
+    comanda fechada DIAS depois do atendimento real inflava
+    "Atendimentos" no dia do FECHAMENTO, não no dia da visita —
+    divergindo do volume real da Agenda naquele dia. Esta correção
+    (Fase E, prioridade 1) separa as duas datas: Faturamento continua
+    na competência de venda (`Order.created_at`); Atendimentos passa a
+    usar a data efetiva do atendimento (`Appointment.starts_at`)."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    branch = _branch(session, org_id)
+    client = _client(session, org_id)
+    prof = _professional(session, org_id, branch.id)
+    svc = _service(session, org_id)
+    cr = _cash_register(session, org_id, branch.id, actor.user_id)
+
+    # Atendimento real: 5 de agosto. Comanda só é fechada (e tem sua
+    # competência de venda) 5 dias depois, dia 10.
+    appt = Appointment(organization_id=org_id, branch_id=branch.id, client_id=client.id, status=AppointmentStatus.PAID)
+    session.add(appt)
+    session.flush()
+    session.add(AppointmentItem(
+        organization_id=org_id, appointment_id=appt.id, service_id=svc.id, professional_id=prof.id,
+        start_at=_dt(2026, 8, 5, 9), end_at=_dt(2026, 8, 5, 10), duration_minutes=60, price=Decimal("100.00"),
+    ))
+    session.flush()
+    order = Order(
+        organization_id=org_id, order_number=_next_order_number(), appointment_id=appt.id,
+        branch_id=branch.id, client_id=client.id, status=OrderStatus.CLOSED,
+        closed_at=_dt(2026, 8, 10), created_at=_dt(2026, 8, 10),
+    )
+    session.add(order)
+    session.flush()
+    session.add(OrderItem(
+        organization_id=org_id, order_id=order.id, service_id=svc.id, professional_id=prof.id,
+        duration_minutes=60, price=Decimal("100.00"), service_name="Serviço", professional_name="Profissional",
+    ))
+    session.add(Payment(
+        organization_id=org_id, order_id=order.id, cash_register_id=cr.id,
+        method=PaymentMethod.PIX, amount=Decimal("100.00"), created_by_name="Teste",
+    ))
+    session.flush()
+
+    # Dia do atendimento real (5): "Atendimentos" = 1, Faturamento = 0
+    # (a venda só é reconhecida na competência de 10).
+    dia_do_atendimento = dashboard_service.get_overview(
+        session, actor, branch_id=None, date_from=_dt(2026, 8, 5, 0), date_to=_dt(2026, 8, 6, 0),
+        compare_from=None, compare_to=None,
+    )
+    assert dia_do_atendimento.kpis.orders_count.value == Decimal("1")
+    assert dia_do_atendimento.kpis.revenue.value == Decimal("0")
+
+    # Dia do fechamento tardio (10): o inverso — Faturamento = 100
+    # (competência de venda), "Atendimentos" = 0 (nenhum agendamento
+    # começou nesse dia) — nunca mais os dois concordando no dia ERRADO.
+    dia_do_fechamento = dashboard_service.get_overview(
+        session, actor, branch_id=None, date_from=_dt(2026, 8, 10, 0), date_to=_dt(2026, 8, 11, 0),
+        compare_from=None, compare_to=None,
+    )
+    assert dia_do_fechamento.kpis.orders_count.value == Decimal("0")
+    assert dia_do_fechamento.kpis.revenue.value == Decimal("100")
 
 
 def test_zero_atendimentos_nao_quebra_ticket_medio_nem_taxa_de_retorno(org_session):
@@ -275,6 +371,107 @@ def test_taxa_de_retorno_compara_em_pontos_percentuais(org_session):
     assert overview.kpis.repeat_rate.comparison_value == Decimal("0.00")
     assert overview.kpis.repeat_rate.delta_points == pytest.approx(100.0)
     assert overview.kpis.repeat_rate.delta_percent is None  # rate nunca usa variação percentual.
+
+
+# ---------------------------------------------------------------------
+# Correção priorizada (Fase E, prioridade 6, genérica a qualquer KPI
+# RATE) — período de COMPARAÇÃO sem população elegível (nenhum cliente
+# servido/nenhum agendamento elegível) desativa a comparação
+# (`has_comparison=False`), nunca finge que a taxa daquele período era
+# 0% (que produziria um "delta" inventado, ex.: "+70,8 p.p." sem base
+# real — achado real de auditoria, org `ingridmegahair`). Mesmo padrão
+# já correto de `_compute_retention_rate`, agora replicado em
+# `_repeat_rate`/`_no_show_rate`.
+# ---------------------------------------------------------------------
+
+
+def test_taxa_de_retorno_sem_cliente_servido_na_comparacao_desativa_comparacao(org_session):
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    branch = _branch(session, org_id)
+    prof = _professional(session, org_id, branch.id)
+    svc = _service(session, org_id)
+    cr = _cash_register(session, org_id, branch.id, actor.user_id)
+    returning_client = _client(session, org_id, "Cliente Recorrente")
+    new_client = _client(session, org_id, "Cliente Novo")
+
+    # Período de comparação (julho): NENHUM cliente servido (org nova/
+    # sem movimento) — população elegível = 0, nunca "0% de retorno".
+    # Período atual (agosto): 2 clientes servidos, 1 já era cliente
+    # antes do período -> 50%.
+    _sale(session, org_id, branch.id, returning_client.id, prof.id, svc.id, cr.id, closed_at=_dt(2026, 6, 1))
+    _sale(session, org_id, branch.id, returning_client.id, prof.id, svc.id, cr.id, closed_at=_dt(2026, 8, 10))
+    _sale(session, org_id, branch.id, new_client.id, prof.id, svc.id, cr.id, closed_at=_dt(2026, 8, 11))
+
+    overview = dashboard_service.get_overview(
+        session, actor, branch_id=None, date_from=_dt(2026, 8, 1), date_to=_dt(2026, 9, 1),
+        compare_from=_dt(2026, 7, 1), compare_to=_dt(2026, 8, 1),
+    )
+    kpi = overview.kpis.repeat_rate
+    # Período ATUAL com dados reais — exibe o valor real, nunca 0 só
+    # porque a comparação está desativada.
+    assert kpi.value == Decimal("50.00")
+    assert kpi.has_comparison is False
+    assert kpi.comparison_value is None
+    assert kpi.delta_points is None
+
+
+def test_taxa_de_retorno_sem_cliente_servido_no_periodo_atual_exibe_zero_real(org_session):
+    """O inverso do teste acima — período ATUAL sem nenhum cliente
+    servido exibe "0" normalmente (resultado real: 0% de retorno hoje),
+    nunca um erro/None vazando pro card. Com uma comparação válida
+    (julho com dados reais), a comparação permanece ATIVA — "caiu de
+    X% pra 0%" é uma afirmação legítima, com base real dos dois lados."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    branch = _branch(session, org_id)
+    prof = _professional(session, org_id, branch.id)
+    svc = _service(session, org_id)
+    cr = _cash_register(session, org_id, branch.id, actor.user_id)
+    returning_client = _client(session, org_id, "Cliente Recorrente")
+    new_client = _client(session, org_id, "Cliente Novo")
+
+    # Julho: cliente recorrente (primeira visita em junho, ANTES do
+    # período) + cliente novo -> 2 servidos, 1 recorrente = 50% de
+    # retorno em julho (mesmo padrão de `test_taxa_de_retorno_cliente_
+    # que_ja_visitou_antes_do_periodo`, agora no período COMPARATIVO).
+    _sale(session, org_id, branch.id, returning_client.id, prof.id, svc.id, cr.id, closed_at=_dt(2026, 6, 1))
+    _sale(session, org_id, branch.id, returning_client.id, prof.id, svc.id, cr.id, closed_at=_dt(2026, 7, 15))
+    _sale(session, org_id, branch.id, new_client.id, prof.id, svc.id, cr.id, closed_at=_dt(2026, 7, 16))
+    # Agosto: nenhuma venda — sem cliente servido no período atual.
+
+    overview = dashboard_service.get_overview(
+        session, actor, branch_id=None, date_from=_dt(2026, 8, 1), date_to=_dt(2026, 9, 1),
+        compare_from=_dt(2026, 7, 1), compare_to=_dt(2026, 8, 1),
+    )
+    kpi = overview.kpis.repeat_rate
+    assert kpi.value == Decimal("0")
+    assert kpi.has_comparison is True
+    assert kpi.comparison_value == Decimal("50.00")
+    assert kpi.delta_points == pytest.approx(-50.0)
+
+
+def test_taxa_de_faltas_sem_agendamento_elegivel_na_comparacao_desativa_comparacao(org_session):
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    branch = _branch(session, org_id)
+    client = _client(session, org_id)
+    prof = _professional(session, org_id, branch.id)
+    svc = _service(session, org_id)
+
+    # Comparação (julho): nenhum agendamento — população elegível = 0.
+    # Atual (agosto): 2 elegíveis, 1 faltou -> 50%.
+    _appointment(session, org_id, branch.id, client.id, prof.id, svc.id, start_at=_dt(2026, 8, 5, 9))
+    session.flush()
+
+    overview = dashboard_service.get_overview(
+        session, actor, branch_id=None, date_from=_dt(2026, 8, 1), date_to=_dt(2026, 9, 1),
+        compare_from=_dt(2026, 7, 1), compare_to=_dt(2026, 8, 1),
+    )
+    kpi = overview.kpis.no_show_rate
+    assert kpi.has_comparison is False
+    assert kpi.comparison_value is None
+    assert kpi.delta_points is None
 
 
 # ---------------------------------------------------------------------

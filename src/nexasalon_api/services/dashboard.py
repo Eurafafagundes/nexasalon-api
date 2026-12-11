@@ -863,14 +863,44 @@ def _revenue_reconciliation_totals(data: _PeriodData) -> tuple[Decimal, Decimal]
 
 
 def _orders_count(data: _PeriodData) -> int:
+    """Comandas FECHADAS no período por competência de venda — conceito
+    de VENDA, não de "atendimento realizado" (ver `_realized_
+    appointments_count`). Desde a correção priorizada (Fase E,
+    prioridade 1) o KPI "Atendimentos" não usa mais esta contagem;
+    mantida como conceito auxiliar interno (ex.: auditoria/diagnóstico),
+    nunca removida porque ainda descreve corretamente "quantas comandas
+    foram fechadas", só não é mais sinônimo de "quantos atendimentos
+    aconteceram"."""
     return len(data.orders)
 
 
+def _ticket_average_orders_count(data: _PeriodData) -> int:
+    """Denominador do Ticket Médio (correção priorizada, Fase E
+    prioridade 3) — só comandas cujo valor DEPOIS do benefício é > 0.
+    Uma Avaliação Gratuita/comanda 100% Cortesia/Fidelidade não é uma
+    "venda" com ticket: seu numerador após-benefício já contribui zero
+    pro Faturamento Bruto EXIBIDO; contá-la no denominador infla a
+    contagem e dilui artificialmente o ticket médio das vendas
+    efetivamente pagas (incompatibilidade de numerador/denominador
+    identificada na auditoria do Dashboard)."""
+    return sum(1 for row in data.orders if (row.total - row.benefit) > 0)
+
+
 def _ticket_average(data: _PeriodData) -> Decimal:
-    count = _orders_count(data)
+    """TICKET MÉDIO = Faturamento Bruto EXIBIDO no Dashboard (após
+    benefícios, `_gross_revenue_after_benefits` — MESMA base do card
+    "Faturamento Após Benefícios" acima) dividido pelas comandas que
+    efetivamente contribuíram receita após benefício (`_ticket_average_
+    orders_count`). Correção priorizada (Fase E, prioridade 3): antes
+    dividia `_revenue()` cru (sem benefício) pelo total de comandas
+    fechadas, divergindo matematicamente do card de Faturamento exibido
+    bem acima dele na mesma tela (achado real de auditoria — ex.:
+    R$517,50 × 28 comandas batia com os R$14.490,00 crus, não com os
+    R$14.280,00 após-benefício mostrados no card)."""
+    count = _ticket_average_orders_count(data)
     if count == 0:
         return Decimal("0")
-    return (_revenue(data) / count).quantize(Decimal("0.01"))
+    return (_gross_revenue_after_benefits(data) / count).quantize(Decimal("0.01"))
 
 
 def _clients_served(data: _PeriodData) -> int:
@@ -881,16 +911,69 @@ def _appointments_count(data: _PeriodData) -> int:
     return len(data.appointments)
 
 
+# ---------------------------------------------------------------------------
+# Correção priorizada (Fase E, prioridade 1) — "Atendimentos" deixa de
+# contar COMANDAS FECHADAS por competência de VENDA (`_orders_count`) e
+# passa a contar ATENDIMENTOS REALIZADOS na própria data efetiva do
+# atendimento (`Appointment.starts_at`, já filtrado na janela do
+# período por `_fetch_period_data` — nenhuma query nova). Por quê: uma
+# comanda fechada dias depois do atendimento real (acerto de pagamento
+# posterior, fechamento tardio) inflava "Atendimentos" no dia ERRADO,
+# divergindo do volume real da Agenda naquele dia (achado real de
+# auditoria — org `ingridmegahair`, 10/12/2026: 28 comandas fechadas
+# nesse dia, mas só 10 delas tinham o agendamento vinculado começando
+# de fato naquele dia).
+#
+# "Realizado" = status FINISHED ou PAID — a visita efetivamente
+# ocorreu (`PAID` só é atingido automaticamente ao fechar a Comanda com
+# pagamento registrado, nunca marcado à mão, ver `AppointmentStatus`).
+# Cobre também o caso "Atendimento sem Comanda" (agendamento chega a
+# FINISHED sem nenhuma Order vinculada, ex.: avaliação gratuita sem
+# venda) — que `_orders_count`/Faturamento nunca contariam.
+# SCHEDULED/CONFIRMED/WAITING/IN_PROGRESS (ainda não concluído) e
+# CANCELLED/NO_SHOW (não realizado, ver `_no_show_rate`) nunca contam
+# aqui.
+# ---------------------------------------------------------------------------
+_REALIZED_APPOINTMENT_STATUSES = (AppointmentStatus.FINISHED, AppointmentStatus.PAID)
+
+
+def _realized_appointments_count(data: _PeriodData) -> int:
+    return sum(1 for appt in data.appointments if appt.status in _REALIZED_APPOINTMENT_STATUSES)
+
+
+def _realized_appointments_series_values(
+    buckets: list[tuple[datetime, datetime]], data: _PeriodData
+) -> list[Decimal]:
+    totals = [Decimal("0")] * len(buckets)
+    for appt in data.appointments:
+        if appt.status not in _REALIZED_APPOINTMENT_STATUSES:
+            continue
+        idx = _bucket_index(buckets, appt.starts_at)
+        if idx is not None:
+            totals[idx] += 1
+    return totals
+
+
 def _no_show_eligible_and_count(data: _PeriodData) -> tuple[int, int]:
     eligible = [a for a in data.appointments if a.status != AppointmentStatus.CANCELLED]
     no_show = [a for a in eligible if a.status == AppointmentStatus.NO_SHOW]
     return len(eligible), len(no_show)
 
 
-def _no_show_rate(data: _PeriodData) -> Decimal:
+def _no_show_rate(data: _PeriodData) -> Decimal | None:
+    """Correção priorizada (Fase E, prioridade 6) — devolve `None`
+    (nunca `Decimal("0")`) quando não há população elegível no período:
+    "sem agendamento elegível" não é o mesmo resultado que "0% de
+    faltas" (uma taxa real, calculada, de zero faltas sobre uma base
+    real). Mesmo padrão já correto de `_compute_retention_rate`
+    (`RetentionSummary`), agora replicado aqui — item explícito do
+    pedido: a correção deve ser genérica a qualquer KPI do tipo RATE,
+    não um remendo isolado. Quem precisa de "0" pra EXIBIR o período
+    atual (nunca pra decidir se a COMPARAÇÃO é válida) converte
+    explicitamente no ponto de chamada (`get_overview`/`_kpi_totals`)."""
     eligible, no_show = _no_show_eligible_and_count(data)
     if eligible == 0:
-        return Decimal("0")
+        return None
     return (Decimal(no_show) / Decimal(eligible) * Decimal(100)).quantize(Decimal("0.01"))
 
 
@@ -941,10 +1024,14 @@ def _repeat_rate(
     data: _PeriodData,
     date_from: datetime,
     first_visit_cache: dict | None = None,
-) -> Decimal:
+) -> Decimal | None:
+    """Correção priorizada (Fase E, prioridade 6) — devolve `None`
+    (nunca `Decimal("0")`) quando não há cliente servido no período:
+    ver docstring de `_no_show_rate` (mesmo padrão, mesma correção
+    genérica a qualquer KPI RATE)."""
     served = _clients_served(data)
     if served == 0:
-        return Decimal("0")
+        return None
     repeat = _repeat_client_count(session, organization_id, branch_id, data, date_from, first_visit_cache)
     return (Decimal(repeat) / Decimal(served) * Decimal(100)).quantize(Decimal("0.01"))
 
@@ -985,18 +1072,6 @@ def _repeat_rate_bucket_values(
         )
         for i in range(len(buckets))
     ]
-
-
-def _orders_count_series_values(buckets: list[tuple[datetime, datetime]], data: _PeriodData) -> list[Decimal]:
-    """"Atendimentos" por bucket — contagem de comandas FECHADAS (nunca
-    `Appointment`, ver docstring do módulo: "Atendimentos" no redesign
-    BI significa venda efetivamente realizada, não volume de agenda)."""
-    totals = [Decimal("0")] * len(buckets)
-    for row in data.orders:
-        idx = _bucket_index(buckets, row.sale_competence)
-        if idx is not None:
-            totals[idx] += 1
-    return totals
 
 
 def _net_revenue_series_values(
@@ -1840,7 +1915,7 @@ def _bucket_values_for_key(
     if key == "new_clients":
         return _new_clients_bucket_values(session, filters, bucket_list, period_data, first_visit_cache)
     if key == "orders_count":
-        return _orders_count_series_values(bucket_list, period_data)
+        return _realized_appointments_series_values(bucket_list, period_data)
     if key == "net_revenue":
         return _net_revenue_series_values(session, filters, bucket_list, period_data)
     if key == "repeat_rate":
@@ -1924,12 +1999,21 @@ def get_overview(
         else None
     )
 
-    orders_count_current = Decimal(_orders_count(current))
-    orders_count_previous = Decimal(_orders_count(comparison)) if comparison is not None else None
+    # "Atendimentos" (correção priorizada, Fase E prioridade 1) —
+    # `_realized_appointments_count`, nunca `_orders_count` (ver
+    # docstring da seção acima).
+    orders_count_current = Decimal(_realized_appointments_count(current))
+    orders_count_previous = Decimal(_realized_appointments_count(comparison)) if comparison is not None else None
 
-    repeat_rate_current = _repeat_rate(
+    # Correção priorizada (Fase E, prioridade 6) — `_repeat_rate` pode
+    # devolver `None` (sem cliente servido no período). O período ATUAL
+    # sem dados exibe "0" (resultado real); só a COMPARAÇÃO sem dados
+    # vira `None`, desativando o delta (nunca "caiu de X% pra 0%" sem
+    # base real) — ver docstring de `_repeat_rate`/`_no_show_rate`.
+    repeat_rate_current_raw = _repeat_rate(
         session, filters.organization_id, filters.branch_id, current, filters.date_from, first_visit_cache
     )
+    repeat_rate_current = repeat_rate_current_raw if repeat_rate_current_raw is not None else Decimal("0")
     repeat_rate_previous = (
         _repeat_rate(
             session, filters.organization_id, filters.branch_id, comparison, filters.compare_from, first_visit_cache
@@ -1937,6 +2021,9 @@ def get_overview(
         if comparison is not None
         else None
     )
+
+    no_show_current_raw = _no_show_rate(current)
+    no_show_current = no_show_current_raw if no_show_current_raw is not None else Decimal("0")
 
     def _sparkline(key: str) -> list[Decimal] | None:
         return _bucket_values_for_key(session, filters, key, current, buckets, first_visit_cache)
@@ -1948,7 +2035,7 @@ def get_overview(
         ),
         clients_served=_kpi_value(KpiKind.COUNT, Decimal(_clients_served(current)), clients_previous),
         appointments_count=_kpi_value(KpiKind.COUNT, Decimal(_appointments_count(current)), appts_previous),
-        no_show_rate=_kpi_value(KpiKind.RATE, _no_show_rate(current), no_show_previous),
+        no_show_rate=_kpi_value(KpiKind.RATE, no_show_current, no_show_previous),
         new_clients=_kpi_value(
             KpiKind.COUNT,
             Decimal(
@@ -2126,9 +2213,16 @@ def _generic_bucket_values(key: str, buckets: list[tuple[datetime, datetime]], d
         return [Decimal(c) for c in counts]
 
     if key == "ticket_average":
-        revenue_totals = _revenue_series_values(buckets, data)
+        # Correção priorizada (Fase E, prioridade 3) — mesma base do
+        # card/KPI (`_ticket_average`): numerador após-benefício
+        # (`_gross_revenue_series_after_benefits`, nunca `_revenue_
+        # series_values` cru) e denominador só com comandas que
+        # contribuíram receita após benefício.
+        revenue_totals = _gross_revenue_series_after_benefits(buckets, data)
         order_counts = [0] * len(buckets)
         for row in data.orders:
+            if (row.total - row.benefit) <= 0:
+                continue
             idx = _bucket_index(buckets, row.sale_competence)
             if idx is not None:
                 order_counts[idx] += 1
@@ -2212,7 +2306,14 @@ def _kpi_totals(
             Decimal(_appointments_count(comparison)) if comparison else None,
         )
     if key == "no_show_rate":
-        return KpiKind.RATE, _no_show_rate(current), (_no_show_rate(comparison) if comparison else None)
+        # Correção priorizada (Fase E, prioridade 6) — mesmo tratamento
+        # de `None` de `get_overview`/`repeat_rate` acima.
+        current_no_show = _no_show_rate(current)
+        return (
+            KpiKind.RATE,
+            current_no_show if current_no_show is not None else Decimal("0"),
+            (_no_show_rate(comparison) if comparison else None),
+        )
     if key == "new_clients":
         current_total = Decimal(
             _new_clients_count(
@@ -2232,13 +2333,24 @@ def _kpi_totals(
         )
         return KpiKind.COUNT, current_total, previous_total
     if key == "orders_count":
+        # "Atendimentos" (correção priorizada, Fase E prioridade 1) —
+        # mesma definição do card no overview: `_realized_appointments_
+        # count`, nunca `_orders_count` (ver `get_overview`).
         return (
             KpiKind.COUNT,
-            Decimal(_orders_count(current)),
-            Decimal(_orders_count(comparison)) if comparison is not None else None,
+            Decimal(_realized_appointments_count(current)),
+            Decimal(_realized_appointments_count(comparison)) if comparison is not None else None,
         )
     if key == "repeat_rate":
-        current_total = _repeat_rate(
+        # Correção priorizada (Fase E, prioridade 6, genérica a QUALQUER
+        # KPI do tipo RATE) — `_repeat_rate` devolve `None` quando a
+        # população do período (clientes servidos) é zero. O período
+        # ATUAL sem dados exibe "0" normalmente (resultado real, não
+        # ausência de dados); só o período de COMPARAÇÃO sem dados
+        # propaga `None` pra `_kpi_value` desativar a comparação —
+        # nunca um `Decimal("0")` que seria lido como "caiu de X% pra
+        # 0%" sem base real.
+        current_repeat_rate = _repeat_rate(
             session, filters.organization_id, filters.branch_id, current, filters.date_from, first_visit_cache
         )
         previous_total = (
@@ -2248,7 +2360,7 @@ def _kpi_totals(
             if comparison is not None
             else None
         )
-        return KpiKind.RATE, current_total, previous_total
+        return KpiKind.RATE, (current_repeat_rate if current_repeat_rate is not None else Decimal("0")), previous_total
     if key == "net_revenue":
         current_summary = _revenue_fee_summary(
             session, filters, _gross_revenue_after_benefits(current), filters.date_from, filters.date_to,
