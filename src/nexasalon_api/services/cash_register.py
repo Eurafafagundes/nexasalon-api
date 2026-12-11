@@ -59,6 +59,18 @@ def _get_register_or_404(session: Session, organization_id: uuid.UUID, register_
     return register
 
 
+def _get_register_or_404_for_update(session: Session, organization_id: uuid.UUID, register_id: uuid.UUID) -> CashRegister:
+    """Mesmo 404 de `_get_register_or_404`, mas travando a linha
+    (`get_for_update`) — usado só por `close_register`, nunca pelo
+    resumo/detalhe (consulta pura, travar lá seria contenção sem
+    ganho nenhum). Ver `cash_register_repo.get_for_update` pra a
+    corrida que isto evita."""
+    register = cash_register_repo.get_for_update(session, organization_id, register_id)
+    if register is None:
+        raise NotFoundError("Caixa não encontrado.")
+    return register
+
+
 def _reload(session: Session, organization_id: uuid.UUID, register_id: uuid.UUID) -> CashRegister:
     session.flush()
     register = cash_register_repo.get(session, organization_id, register_id)
@@ -274,8 +286,14 @@ def assert_register_open_and_in_org(session: Session, organization_id: uuid.UUID
     """Reaproveitado por `services/orders.py::close_order` — todo
     pagamento de comanda precisa de um caixa aberto, da mesma
     organização, pra ser concluído (item "pagamento obrigatoriamente
-    vinculado ao caixa"). Nunca cria um caixa automaticamente."""
-    register = cash_register_repo.get(session, organization_id, register_id)
+    vinculado ao caixa"). Nunca cria um caixa automaticamente.
+
+    `get_for_update` (nunca `get` simples) — serializa contra
+    `close_register` lendo/travando a MESMA linha (ver docstring de
+    `cash_register_repo.get_for_update` pra a corrida real que isto
+    evita: pagamento anexado no instante exato em que o caixa está
+    sendo fechado, ficando fora do saldo físico já contado)."""
+    register = cash_register_repo.get_for_update(session, organization_id, register_id)
     if register is None:
         raise NotFoundError("Caixa não encontrado.")
     if register.status != CashRegisterStatus.OPEN:
@@ -297,7 +315,12 @@ def register_movement(
     method: PaymentMethod = PaymentMethod.CASH,
     competence_date: date | None = None,
 ) -> CashRegister:
-    register = _get_register_or_404(session, actor.organization_id, register_id)
+    # `_get_register_or_404_for_update` — mesma corrida de
+    # `assert_register_open_and_in_org` vs. `close_register`: sem a
+    # trava, uma sangria/suprimento podia ser anexada no instante exato
+    # em que outra transação já lia o caixa como "aberto" e seguia pro
+    # fechamento, ficando fora do saldo físico já contado.
+    register = _get_register_or_404_for_update(session, actor.organization_id, register_id)
     if register.status != CashRegisterStatus.OPEN:
         raise ValidationDomainError("Só é possível registrar entrada/despesa em um caixa aberto.")
 
@@ -568,7 +591,7 @@ def close_register(
     counted_amount: Decimal | None,
     closing_notes: str | None,
 ) -> CashRegister:
-    register = _get_register_or_404(session, actor.organization_id, register_id)
+    register = _get_register_or_404_for_update(session, actor.organization_id, register_id)
     if register.status != CashRegisterStatus.OPEN:
         raise ConflictError("Este caixa já está fechado.")
 
