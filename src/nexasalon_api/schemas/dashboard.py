@@ -96,15 +96,18 @@ class ProfessionalPerformanceRow(BaseModel):
 
 class ClientPerformanceRow(BaseModel):
     """Uma linha do "Ranking de Clientes" (rodada de interatividade
-    analítica) — MESMA granularidade de `ProfessionalPerformanceRow`
-    (faturamento de `OrderItem`, nunca `OrderProductItem`/produtos —
-    consistente com Top Serviços/Profissionais, que também não incluem
-    produto). `orders_count` é nº de comandas FECHADAS deste cliente no
-    período (mesma definição de "Atendimentos" usada no resto do
-    Dashboard). `last_visit` é o `Order.created_at` (competência de
-    venda — correção priorizada, nunca mais `closed_at`) mais recente
-    do cliente DENTRO do período filtrado (não a última visita da vida
-    inteira dele)."""
+    analítica) — `revenue` é o consumo TOTAL do cliente (serviço +
+    produto, fórmula canônica de Faturamento — correção priorizada,
+    Fase E/auditoria complementar item 4: a versão anterior só somava
+    serviço). Deliberadamente DIFERENTE de `ProfessionalPerformanceRow`
+    (nunca inclui produto — `OrderProductItem` não tem
+    `professional_id`) e de Top Serviços (exclusivamente serviço).
+    `orders_count` é nº de comandas FECHADAS deste cliente no período
+    (mesma definição de "Atendimentos" usada no resto do Dashboard,
+    inclui comanda só-produto sem nenhum serviço). `last_visit` é o
+    `Order.created_at` (competência de venda) mais recente do cliente
+    DENTRO do período filtrado (não a última visita da vida inteira
+    dele)."""
 
     client_id: uuid.UUID
     client_name: str

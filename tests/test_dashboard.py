@@ -2255,6 +2255,60 @@ def test_top_clients_respeita_periodo(org_session):
     assert overview.top_clients[0].revenue == Decimal("100")  # só a venda DENTRO do período.
 
 
+def test_top_clients_soma_servico_e_produto_no_faturamento_total(org_session):
+    """Auditoria complementar (Fase E, item 4) — Ranking de Clientes
+    deve somar serviço + produto (consumo TOTAL), nunca só serviço
+    como Top Serviços/Profissionais."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    branch = _branch(session, org_id)
+    client = _client(session, org_id, name="Cliente Servico Produto")
+    prof = _professional(session, org_id, branch.id)
+    cr = _cash_register(session, org_id, branch.id, actor.user_id)
+    service_id = _service(session, org_id).id
+    product = _product(session, org_id, "Shampoo")
+    order = _sale(session, org_id, branch.id, client.id, prof.id, service_id, cr.id, closed_at=_dt(2026, 8, 10), price=Decimal("100"))
+    _add_product_item(session, org_id, order, product, quantity=Decimal("1"), unit_price=Decimal("50"))
+
+    overview = dashboard_service.get_overview(
+        session, actor, branch_id=None, date_from=_dt(2026, 8, 1, 0), date_to=_dt(2026, 9, 1, 0),
+        compare_from=None, compare_to=None,
+    )
+    assert len(overview.top_clients) == 1
+    assert overview.top_clients[0].revenue == Decimal("150")  # R$100 servico + R$50 produto.
+    assert overview.top_clients[0].orders_count == 1
+
+
+def test_top_clients_conta_comanda_somente_produto_sem_servico(org_session):
+    """Mesma correção da Fase E, prioridade 1 (comanda só-produto conta
+    como atendimento) estendida ao Ranking de Clientes — a query não
+    pode depender de JOIN com `OrderItem` pra listar a comanda/cliente."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    branch = _branch(session, org_id)
+    client = _client(session, org_id, name="Cliente So Produto")
+    prof = _professional(session, org_id, branch.id)
+    cr = _cash_register(session, org_id, branch.id, actor.user_id)
+    service_id = _service(session, org_id).id
+    product = _product(session, org_id, "Condicionador")
+    appt = _appointment(session, org_id, branch.id, client.id, prof.id, service_id, start_at=_dt(2026, 8, 10, 9))
+    order = _closed_order(
+        session, org_id, branch.id, client.id, appt.id, closed_at=_dt(2026, 8, 10, 11),
+        items=[], payments=[{"method": PaymentMethod.PIX, "amount": Decimal("50")}],
+        cash_register_id=cr.id,
+    )
+    _add_product_item(session, org_id, order, product, quantity=Decimal("1"), unit_price=Decimal("50"))
+
+    overview = dashboard_service.get_overview(
+        session, actor, branch_id=None, date_from=_dt(2026, 8, 1, 0), date_to=_dt(2026, 9, 1, 0),
+        compare_from=None, compare_to=None,
+    )
+    assert len(overview.top_clients) == 1
+    assert overview.top_clients[0].client_name == "Cliente So Produto"
+    assert overview.top_clients[0].revenue == Decimal("50")
+    assert overview.top_clients[0].orders_count == 1
+
+
 def test_payment_method_detail_isolamento_entre_organizacoes(org_session):
     session, org_a = org_session
     actor_a = _actor(session, org_a)
