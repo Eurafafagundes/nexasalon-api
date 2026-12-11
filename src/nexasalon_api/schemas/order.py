@@ -458,9 +458,18 @@ class OrderRead(BaseModel):
     # fechamento).
     sale_competence_override: datetime | None
     sale_competence: datetime
+    # Aviso discreto (seção 4, "comandas criadas posteriormente ao
+    # atendimento") — só preenchido por `create_order` (API), quando o
+    # agendamento de origem tem `starts_at`; demais chamadores de
+    # `from_order` (listagens, detalhe, etc.) deixam `None` — o aviso só
+    # faz sentido no MOMENTO da criação, nunca recalculado depois (a
+    # comanda não guarda isto, é derivado do Appointment só nesse
+    # instante). Frontend compara com "hoje" no fuso da unidade (já
+    # disponível em outras telas) pra decidir se mostra o aviso.
+    appointment_starts_at: datetime | None = None
 
     @classmethod
-    def from_order(cls, order: Order) -> "OrderRead":
+    def from_order(cls, order: Order, *, appointment_starts_at: datetime | None = None) -> "OrderRead":
         subtotal = order_totals.order_total(order)
         total_benefit_amount = sum(
             (item.benefit_amount for item in order.items if item.benefit_amount is not None), Decimal("0")
@@ -493,6 +502,7 @@ class OrderRead(BaseModel):
             closed_by=order.closed_by,
             sale_competence_override=order.sale_competence_override,
             sale_competence=order_totals.sale_competence(order),
+            appointment_starts_at=appointment_starts_at,
         )
 
 
