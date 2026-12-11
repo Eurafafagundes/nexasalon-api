@@ -1302,22 +1302,35 @@ def _professionals(session: Session, filters: DashboardFilters) -> list[Professi
 
 
 def _top_clients(session: Session, filters: DashboardFilters) -> list[ClientPerformanceRow]:
-    """Ranking de Clientes por faturamento — MESMO padrão de
-    `_professionals` (agregação SQL própria, `OrderItem.price` de
-    comandas fechadas, nunca `OrderProductItem`/produto — consistente
-    com Top Serviços/Profissionais). `orders_count` conta comandas
+    """Ranking de Clientes por faturamento — consumo TOTAL do cliente
+    (serviços `OrderItem.price` + produtos `OrderProductItem.quantity *
+    unit_price`, fórmula CANÔNICA de FATURAMENTO, mesma de
+    `_fetch_period_data`/`order_totals.py::order_total`) — correção
+    priorizada (Fase E, auditoria complementar, item 4): a versão
+    anterior só somava serviço (igual a Top Serviços/Profissionais),
+    mas aqui a métrica é "faturamento total do cliente" — produto
+    vendido é receita real do cliente e não podia ficar de fora.
+    Deliberadamente DIFERENTE de `_professionals` (nunca inclui
+    produto: `OrderProductItem` não tem `professional_id`, não há a
+    quem atribuir a venda) e de `_top_services` (exclusivamente
+    serviço, por natureza/nome do indicador) — NÃO aplicar este mesmo
+    tratamento aos outros dois rankings.
+
+    Três queries SEPARADAS (nunca um join único entre Order/OrderItem/
+    OrderProductItem, que duplicaria por produto cartesiano — mesmo
+    raciocínio de `_fetch_period_data`): a população de comandas do
+    cliente vem direto de `Order` (nunca exige item de serviço — uma
+    comanda só-produto conta como atendimento, mesma correção já
+    aplicada ao Faturamento geral/`clients_served`), serviço e produto
+    somados cada um na sua própria query. `orders_count` conta comandas
     DISTINTAS (não itens) — um cliente com 1 comanda de 3 serviços
-    ainda é "1 atendimento", mesma semântica do KPI "Atendimentos"."""
+    ainda é "1 atendimento", mesma semântica do KPI "Atendimentos".
+    Ordenação/limite são feitos em Python depois de somar as duas
+    receitas (SQL não ordena por uma soma vinda de queries diferentes
+    sem join)."""
     competence = sale_competence_expr()
-    stmt = (
-        select(
-            Order.client_id,
-            func.max(Client.name),
-            func.sum(OrderItem.price),
-            func.count(func.distinct(Order.id)),
-            func.max(competence),
-        )
-        .join(OrderItem, OrderItem.order_id == Order.id)
+    orders_stmt = (
+        select(Order.client_id, func.max(Client.name), func.count(Order.id), func.max(competence))
         .join(Client, Client.id == Order.client_id)
         .where(
             Order.organization_id == filters.organization_id,
@@ -1326,26 +1339,65 @@ def _top_clients(session: Session, filters: DashboardFilters) -> list[ClientPerf
             competence < filters.date_to,
         )
         .group_by(Order.client_id)
-        .order_by(func.sum(OrderItem.price).desc())
-        .limit(_CLIENTS_LIMIT)
+    )
+    services_stmt = (
+        select(Order.client_id, func.coalesce(func.sum(OrderItem.price), 0))
+        .join(OrderItem, OrderItem.order_id == Order.id)
+        .where(
+            Order.organization_id == filters.organization_id,
+            Order.status == OrderStatus.CLOSED,
+            competence >= filters.date_from,
+            competence < filters.date_to,
+        )
+        .group_by(Order.client_id)
+    )
+    products_stmt = (
+        select(Order.client_id, func.coalesce(func.sum(OrderProductItem.quantity * OrderProductItem.unit_price), 0))
+        .join(OrderProductItem, OrderProductItem.order_id == Order.id)
+        .where(
+            Order.organization_id == filters.organization_id,
+            Order.status == OrderStatus.CLOSED,
+            competence >= filters.date_from,
+            competence < filters.date_to,
+        )
+        .group_by(Order.client_id)
     )
     if filters.branch_id is not None:
-        stmt = stmt.where(Order.branch_id == filters.branch_id)
+        orders_stmt = orders_stmt.where(Order.branch_id == filters.branch_id)
+        services_stmt = services_stmt.where(Order.branch_id == filters.branch_id)
+        products_stmt = products_stmt.where(Order.branch_id == filters.branch_id)
+
+    names: dict[uuid.UUID, str] = {}
+    orders_count_by_client: dict[uuid.UUID, int] = {}
+    last_visit_by_client: dict[uuid.UUID, datetime] = {}
+    for client_id, name, orders_count, last_visit in session.execute(orders_stmt).all():
+        names[client_id] = name
+        orders_count_by_client[client_id] = orders_count
+        last_visit_by_client[client_id] = last_visit
+
+    services_by_client: dict[uuid.UUID, Decimal] = {
+        row[0]: Decimal(row[1]) for row in session.execute(services_stmt).all()
+    }
+    products_by_client: dict[uuid.UUID, Decimal] = {
+        row[0]: Decimal(row[1]) for row in session.execute(products_stmt).all()
+    }
+
     rows = []
-    for client_id, name, revenue, orders_count, last_visit in session.execute(stmt).all():
-        revenue = Decimal(revenue)
+    for client_id, orders_count in orders_count_by_client.items():
+        revenue = services_by_client.get(client_id, Decimal(0)) + products_by_client.get(client_id, Decimal(0))
         ticket = (revenue / orders_count).quantize(Decimal("0.01")) if orders_count else None
         rows.append(
             ClientPerformanceRow(
                 client_id=client_id,
-                client_name=name,
+                client_name=names[client_id],
                 orders_count=orders_count,
                 revenue=revenue,
                 ticket_average=ticket,
-                last_visit=last_visit,
+                last_visit=last_visit_by_client[client_id],
             )
         )
-    return rows
+    rows.sort(key=lambda row: row.revenue, reverse=True)
+    return rows[:_CLIENTS_LIMIT]
 
 
 def _status_distribution(data: _PeriodData) -> list[StatusDistributionRow]:
