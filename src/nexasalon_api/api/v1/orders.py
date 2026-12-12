@@ -2,11 +2,13 @@ import uuid
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from nexasalon_api.api.deps import get_db, require_permission
 from nexasalon_api.core.actor import ActorContext
 from nexasalon_api.core.exceptions import NotFoundError
+from nexasalon_api.models.appointment import Appointment
 from nexasalon_api.models.enums import OrderStatus
 from nexasalon_api.schemas.order import (
     ConsolidatedOrderClose,
@@ -93,7 +95,29 @@ def list_orders(
         session, actor, status=status_filter, client_id=client_id, professional_id=professional_id,
         order_number=order_number, date_from=date_from, date_to=date_to,
     )
-    return [OrderRead.from_order(o) for o in orders]
+    # Seção 1 ("Comandas Abertas" — data do atendimento vinculado) — UMA
+    # query em lote pros `Appointment.starts_at` de todas as comandas da
+    # página, nunca N chamadas de `_appointment_starts_at` (que existe só
+    # pros endpoints de item único). Só informativo (mesmo raciocínio da
+    # docstring de `_appointment_starts_at`): `appointment_id` é FK
+    # RESTRICT pra dentro da MESMA organização do `Order`, então o filtro
+    # por `organization_id` aqui é suficiente, sem precisar repetir a
+    # checagem de escopo de agenda que `get_appointment` faz pro item
+    # único.
+    appointment_ids = {o.appointment_id for o in orders}
+    starts_at_by_appointment: dict[uuid.UUID, datetime] = {}
+    if appointment_ids:
+        rows = session.execute(
+            select(Appointment.id, Appointment.starts_at).where(
+                Appointment.organization_id == actor.organization_id,
+                Appointment.id.in_(appointment_ids),
+            )
+        ).all()
+        starts_at_by_appointment = {row.id: row.starts_at for row in rows}
+    return [
+        OrderRead.from_order(o, appointment_starts_at=starts_at_by_appointment.get(o.appointment_id))
+        for o in orders
+    ]
 
 
 @router.post("", response_model=OrderRead, status_code=status.HTTP_201_CREATED, summary="Abrir comanda de um agendamento")
