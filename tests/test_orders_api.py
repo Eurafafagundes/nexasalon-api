@@ -734,6 +734,13 @@ def test_sale_date_isolamento_multi_tenant_outro_tenant_nao_altera_competencia(c
     `org_a_actor`, seja no close individual ou no consolidado."""
     c_a = client_as(org_a_actor)
     order, register = _open_order_ready_to_close(c_a)
+    # `close-consolidated` exige >= 2 comandas distintas no payload — uma
+    # segunda comanda da MESMA cliente, também em org_a, só pra satisfazer
+    # essa exigência antes mesmo de chegar na checagem de tenant; o que
+    # este teste prova é que org_b nunca alcança NENHUMA das duas.
+    second_appt = _setup_finished_appointment(c_a, client_id=order["client_id"], start_at="2026-08-13T16:00:00-03:00")
+    _open_register_for(c_a, second_appt["branch_id"])
+    second_order = c_a.post("/api/v1/orders", json={"appointment_id": second_appt["id"]}).json()
 
     c_b = client_as(org_b_actor)
     resp = c_b.post(
@@ -748,7 +755,7 @@ def test_sale_date_isolamento_multi_tenant_outro_tenant_nao_altera_competencia(c
     resp_consolidated = c_b.post(
         f"/api/v1/orders/{order['id']}/close-consolidated",
         json={
-            "order_ids": [order["id"]],
+            "order_ids": [order["id"], second_order["id"]],
             "payments": [{"method": "pix", "amount": order["total"], "cash_register_id": register["id"]}],
             "sale_dates": {order["id"]: "2026-01-01"},
         },
