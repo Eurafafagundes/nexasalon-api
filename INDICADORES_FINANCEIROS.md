@@ -46,7 +46,18 @@ sale_competence_expr()  (models/order.py)
   "regularização temporária de vendas antigas") — preenchido SÓ quando
   o usuário escolhe conscientemente uma "Data da venda" diferente no
   fechamento (`OrderClose.sale_date`, `services/orders.py::
-  close_order`). Nunca em massa, sempre auditado via `AuditLog`.
+  close_order`; no fechamento consolidado, `ConsolidatedOrderClose.
+  sale_dates` — um MAPA esparso `order_id -> date`, nunca uma data
+  única pro lote inteiro, cada comanda ausente do mapa preserva sua
+  própria competência). Nunca em massa automaticamente, sempre
+  auditado via `AuditLog` (um registro por comanda alterada).
+- **Permissão dedicada** (`orders.edit_sale_date`, migration 0068,
+  concedida de fábrica só a OWNER/ADMIN): quem só tem `payments.
+  register` fecha comandas normalmente, mas NUNCA altera a
+  competência — `sale_date`/`sale_dates` preenchido sem essa permissão
+  é 403, mesmo tendo `payments.register`. Gerenciável em Equipe e
+  acessos (`ManageAccessDrawer`), independente dos 3 níveis de
+  Comandas (mesmo padrão de `orders.reopen`).
 - **Nunca usar**: `Order.closed_at` (quando foi fechada/paga — mistura
   competência com evento de caixa) nem `CashRegister.opened_at`/
   `closed_at` (sessão de caixa, não é competência de venda nenhuma).
@@ -90,22 +101,58 @@ da comanda, nunca por `Payment.created_at`.
 Nunca descontar automaticamente comissões, despesas ou impostos desse
 KPI (ver `nexasalon/CLAUDE.md` seção 15). "Resultado operacional"/
 "lucro" só quando todas as fontes existirem e a semântica estiver
-definida — ver Resultado Disponível abaixo.
+definida — ver Resultado operacional estimado abaixo.
 
-## 5. Resultado Disponível — consistência de população
+## 5. Resultado operacional estimado — consistência de população
+
+(Card do Dashboard, `available-result-card.tsx` — nome exibido
+renomeado de "Resultado disponível"; o identificador interno
+`_available_result` não muda.)
 
 A Comissão OFICIAL (`services/commissions.py`, tela Comissões)
 continua em `Order.closed_at` — decisão separada, nunca redesenhada
-aqui. Mas dentro do Resultado Disponível, subtrair essa comissão
-(população `closed_at`) de uma receita calculada em população
-`sale_competence` seria matematicamente inconsistente mês a mês. Por
-isso `_available_result` usa uma comissão ECONÔMICA PRÓPRIA
+aqui. Mas dentro do Resultado operacional estimado, subtrair essa
+comissão (população `closed_at`) de uma receita calculada em
+população `sale_competence` seria matematicamente inconsistente mês a
+mês. Por isso `_available_result` usa uma comissão ECONÔMICA PRÓPRIA
 (`row.commission`), populada pela MESMA população de `data.orders` —
 nunca uma segunda chamada a `commissions_service.get_overview`.
-Receita e comissão do Resultado Disponível sempre somam a mesma
-população. Isso é uma leitura deliberadamente diferente (mesmo valor
-econômico por item, população diferente) da "Comissão Calculada"
-oficial mostrada em outros lugares.
+Receita e comissão do Resultado operacional estimado sempre somam a
+mesma população. Isso é uma leitura deliberadamente diferente (mesmo
+valor econômico por item, população diferente) da "Comissão
+Calculada" oficial mostrada em outros lugares.
+
+## 5.1 Caso real auditado — Atendimento vs. Competência de venda (`ingridmegahair`, 10/12/2026)
+
+Auditoria encontrou 28 comandas da organização `ingridmegahair` com
+competência efetiva (`COALESCE(sale_competence_override, created_at)`)
+em 10/12/2026, somando R$ 14.280,00 — mas o ATENDIMENTO
+(`Appointment.starts_at`) de 18 delas havia ocorrido em dias
+ANTERIORES:
+
+| Atendimento | Nº comandas | Valor após benefícios |
+|---|---|---|
+| 05/12 | 2 | R$ 980,00 |
+| 08/12 | 6 | R$ 2.600,00 |
+| 09/12 | 10 | R$ 8.120,00 |
+| 10/12 | 10 | R$ 2.580,00 |
+| **Total** | **28** | **R$ 14.280,00** |
+
+Nenhuma das 28 usava `sale_competence_override` (todas `NULL`) — não
+houve regularização manual nem bug de query: é a regra padrão
+("competência = data de criação da comanda") funcionando exatamente
+como desenhado, aplicada a um lançamento retroativo em lote (as 28
+comandas foram criadas E fechadas em 10/12, para atendimentos de até 5
+dias antes). O problema real era de VISIBILIDADE: nada no produto, no
+momento do lançamento, deixava claro que aquele atendimento era de um
+dia anterior — motivou o aviso de "comanda criada para atendimento de
+data passada" (seção 14.1 de `nexasalon/CLAUDE.md`) e a idade/data
+completa nos cards de "Comandas Abertas".
+
+Regularizar esse caso específico (aplicar `sale_competence_override` =
+dia real do atendimento nas 18 comandas antigas) é uma decisão de
+negócio separada, nunca automática — sujeita a autorização explícita
+do usuário, nunca disparada como efeito colateral de outra mudança.
 
 ---
 
