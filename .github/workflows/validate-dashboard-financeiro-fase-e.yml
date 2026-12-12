@@ -1,0 +1,64 @@
+name: Validação — Dashboard + integridade financeira/fechamento de caixa (Fase E)
+
+# Só dispara nesta branch exclusiva de validação — nunca em main, nunca
+# em push normal de outra branch. NÃO aciona deploy no Render nem na
+# Vercel (nenhuma das duas plataformas observa esta branch).
+on:
+  push:
+    branches:
+      - ci-check-backend
+  workflow_dispatch: {}
+
+jobs:
+  dashboard-financeiro-validation:
+    name: Dashboard (Atendimentos/Ticket Médio/Comandas Fechadas/Ranking) + competência de venda + fechamento obrigatório de caixa
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "Instalar dependências (extras de dev: pgserver, pytest, httpx)"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # tests/conftest.py roda "alembic upgrade head" (confirma head
+      # real 0067, sem migration nova nesta branch) num Postgres
+      # isolado próprio dos testes, antes de qualquer teste rodar.
+      - name: "Dashboard + Caixa + Comandas (homologação Fase E) — suite completa"
+        run: |
+          set +e
+          pytest tests/test_cash_register.py tests/test_cash_register_config.py \
+                 tests/test_dashboard.py tests/test_dashboard_bi_update.py \
+                 tests/test_orders_api.py -v > pytest_fase_e.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_fase_e.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Lista completa de falhas - Fase E::$summary"
+            encoded=$(tail -n 200 pytest_fase_e.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=pytest Fase E falhou (exit $code) - ultimas 200 linhas::$encoded"
+          else
+            echo "::notice title=Fase E - suite completa::OK, sem falhas"
+          fi
+          exit $code
+
+      # Regressão ampla — confirma que as mudanças (sale_competence_expr,
+      # is_register_stale, appointment_starts_at, FOR UPDATE) não quebram
+      # nada fora do escopo direto (extrato financeiro, comandas em geral).
+      - name: "Regressão — extrato financeiro e comandas (test_extract.py, test_orders.py)"
+        run: |
+          set +e
+          pytest tests/test_extract.py tests/test_extract_export.py tests/test_orders.py -v > pytest_regression.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            summary=$(grep -E "^(FAILED|ERROR) " pytest_regression.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Lista completa de falhas - regressao extrato/comandas::$summary"
+            encoded=$(tail -n 150 pytest_regression.log | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=pytest regressao falhou (exit $code) - ultimas 150 linhas::$encoded"
+          else
+            echo "::notice title=Regressao extrato/comandas::OK, sem falhas"
+          fi
+          exit $code
