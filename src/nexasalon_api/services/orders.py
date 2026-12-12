@@ -52,6 +52,7 @@ from nexasalon_api.core.actor import ActorContext
 from nexasalon_api.core.client_privacy import client_can_view_contact
 from nexasalon_api.core.exceptions import (
     ConflictError,
+    ForbiddenError,
     NotFoundError,
     ValidationDomainError,
 )
@@ -899,6 +900,14 @@ def update_product_item(
     return _reload(session, organization_id, order_id)
 
 
+# Rodada "Gestão de comandas abertas e competência financeira no
+# fechamento" (migration 0068) — gate dedicado pra `sale_date`/
+# `sale_dates`, separado de `payments.register` (que só autoriza fechar
+# comanda/registrar pagamento, nunca alterar a DATA a que a venda é
+# atribuída). Usado por `close_order` e `close_orders_consolidated`.
+_EDIT_SALE_DATE_PERMISSION = "orders.edit_sale_date"
+
+
 def close_order(session: Session, actor: ActorContext, order_id: uuid.UUID, data: OrderClose) -> Order:
     """Fecha a comanda: registra pagamento(s), baixa estoque de cada
     linha de produto e promove o Appointment pra `paid` — tudo dentro
@@ -1091,6 +1100,8 @@ def close_order(session: Session, actor: ActorContext, order_id: uuid.UUID, data
     sale_competence_override_previous = order.sale_competence_override
     new_sale_competence_override: datetime | None = None
     if data.sale_date is not None:
+        if _EDIT_SALE_DATE_PERMISSION not in actor.permissions:
+            raise ForbiddenError("Você não tem permissão para alterar a data da venda desta comanda.")
         tz = availability_service.effective_timezone(session, organization_id, order.branch_id)
         new_sale_competence_override = datetime.combine(data.sale_date, time(12, 0), tzinfo=tz)
         order.sale_competence_override = new_sale_competence_override
@@ -1183,6 +1194,19 @@ def close_orders_consolidated(
     for order in orders:
         if order.status != OrderStatus.OPEN:
             raise ConflictError(f"A comanda #{order.order_number} já está fechada ou cancelada.")
+
+    # Competência individual por comanda (nunca uma data única pro lote;
+    # ver docstring de `ConsolidatedOrderClose.sale_dates`) — valida ANTES
+    # de qualquer efeito colateral (lock já aconteceu acima, mas nada foi
+    # escrito ainda): chave fora do lote é erro, e o gate de permissão é
+    # checado uma única vez se o mapa vier não-vazio (mesma permissão que
+    # `close_order` exige pra `sale_date`).
+    if data.sale_dates:
+        unknown = set(data.sale_dates) - set(order_ids)
+        if unknown:
+            raise ValidationDomainError("sale_dates contém uma comanda que não faz parte deste fechamento.")
+        if _EDIT_SALE_DATE_PERMISSION not in actor.permissions:
+            raise ForbiddenError("Você não tem permissão para alterar a data da venda destas comandas.")
 
     # Etapa H — mesma trava de `close_order`, uma vez por UNIDADE
     # distinta entre as comandas envolvidas (o caso comum é todas na
@@ -1312,6 +1336,22 @@ def close_orders_consolidated(
             item.commission_status = commission.commission_status
 
     now = datetime.now(timezone.utc)
+    # Competência individual (ver validação acima) — resolvida ANTES do
+    # loop que fecha as comandas, pra capturar o valor PREVIOUS de cada
+    # uma antes de qualquer escrita (mesmo raciocínio de `close_order`).
+    sale_competence_override_previous: dict[uuid.UUID, datetime | None] = {
+        order.id: order.sale_competence_override for order in orders_by_number
+    }
+    new_sale_competence_override: dict[uuid.UUID, datetime] = {}
+    for order in orders_by_number:
+        sale_date = data.sale_dates.get(order.id)
+        if sale_date is None:
+            continue
+        tz = availability_service.effective_timezone(session, organization_id, order.branch_id)
+        new_override = datetime.combine(sale_date, time(12, 0), tzinfo=tz)
+        order.sale_competence_override = new_override
+        new_sale_competence_override[order.id] = new_override
+
     for order in orders_by_number:
         appointments_service.mark_paid(session, actor, order.appointment_id)
         order.status = OrderStatus.CLOSED
@@ -1322,15 +1362,23 @@ def close_orders_consolidated(
 
     sibling_numbers = [o.order_number for o in orders_by_number]
     for order in orders_by_number:
+        audit_new_values = {
+            "status": "closed", "change_type": "consolidated_close",
+            "order_total": str(totals[order.id]), "grand_total": str(grand_total),
+            "related_order_numbers": sibling_numbers,
+        }
+        audit_old_values: dict = {"status": "open"}
+        override = new_sale_competence_override.get(order.id)
+        if override is not None:
+            audit_new_values["sale_competence_override"] = override.isoformat()
+            audit_new_values["sale_competence_override_reason"] = "regularizacao_manual_no_fechamento_consolidado"
+            previous = sale_competence_override_previous[order.id]
+            audit_old_values["sale_competence_override"] = previous.isoformat() if previous else None
         audit_log_repo.create(
             session, organization_id=organization_id, user_id=actor.user_id, entity_type="order",
             entity_id=order.id, action=AuditAction.UPDATE,
-            old_values={"status": "open"},
-            new_values={
-                "status": "closed", "change_type": "consolidated_close",
-                "order_total": str(totals[order.id]), "grand_total": str(grand_total),
-                "related_order_numbers": sibling_numbers,
-            },
+            old_values=audit_old_values,
+            new_values=audit_new_values,
         )
 
     return [_reload(session, organization_id, o.id) for o in orders_by_number]

@@ -316,6 +316,20 @@ class ConsolidatedOrderClose(BaseModel):
     # Lista VAZIA aceita, mesmo raciocínio de `OrderClose.payments`
     # (lote onde a soma de todas as comandas dá R$0).
     payments: list[PaymentCreate] = Field(default_factory=list)
+    # `sale_dates` (rodada "Gestão de comandas abertas e competência
+    # financeira no fechamento") — MAPA esparso `order_id -> nova data da
+    # venda`, nunca uma data única pro lote inteiro: cada comanda do
+    # fechamento consolidado preserva sua PRÓPRIA competência
+    # (`sale_competence_override` individual) por padrão. Só a comanda
+    # cuja chave aparece aqui recebe o ajuste explícito — as demais do
+    # lote nunca são tocadas automaticamente, mesmo fechando juntas no
+    # mesmo lote/mesmo dia. Mesma semântica/gate de permissão
+    # (`orders.edit_sale_date`) e mesma auditoria POR comanda que
+    # `OrderClose.sale_date` já tem — ver `services/orders.py::
+    # close_orders_consolidated`. Chave fora de `order_ids` é erro de
+    # validação (não existe "ajustar a competência de uma comanda que
+    # não está sendo fechada neste lote").
+    sale_dates: dict[uuid.UUID, date] = Field(default_factory=dict)
 
 
 class OrderItemRead(BaseModel):

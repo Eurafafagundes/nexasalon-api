@@ -16,6 +16,7 @@ from nexasalon_api.core.actor import ActorContext
 from nexasalon_api.core.db import SessionLocal
 from nexasalon_api.core.exceptions import (
     ConflictError,
+    ForbiddenError,
     NotFoundError,
     ValidationDomainError,
 )
@@ -35,6 +36,7 @@ from nexasalon_api.models.service import ProfessionalService, Service
 from nexasalon_api.repositories import professional_repo, service_repo
 from nexasalon_api.schemas.appointment import AppointmentCreate, AppointmentItemCreate
 from nexasalon_api.schemas.order import (
+    ConsolidatedOrderClose,
     OrderCancel,
     OrderClose,
     OrderItemBenefitUpdate,
@@ -1890,7 +1892,7 @@ def test_fechar_hoje_venda_antiga_com_sale_date_regulariza_a_competencia(org_ses
     from datetime import date as date_type
 
     session, org_id = org_session
-    actor = _actor(session, org_id)
+    actor = _actor(session, org_id, permissions=_ALL_AGENDA_PERMS | {"orders.edit_sale_date"})
     appt, branch, *_ = _finished_appointment_with_two_services(session, org_id, actor)
     order = orders.create_order(session, actor, appt.id)
     total = order_totals.order_total(order)
@@ -1936,7 +1938,7 @@ def test_reabrir_e_refechar_sem_novo_sale_date_preserva_a_competencia_regulariza
     from datetime import date as date_type
 
     session, org_id = org_session
-    actor = _actor(session, org_id)
+    actor = _actor(session, org_id, permissions=_ALL_AGENDA_PERMS | {"orders.edit_sale_date"})
     appt, *_ = _finished_appointment_with_two_services(session, org_id, actor)
     order = orders.create_order(session, actor, appt.id)
     total = order_totals.order_total(order)
@@ -1966,7 +1968,7 @@ def test_reabrir_e_refechar_com_novo_sale_date_atualiza_a_competencia(org_sessio
     from datetime import date as date_type
 
     session, org_id = org_session
-    actor = _actor(session, org_id)
+    actor = _actor(session, org_id, permissions=_ALL_AGENDA_PERMS | {"orders.edit_sale_date"})
     appt, *_ = _finished_appointment_with_two_services(session, org_id, actor)
     order = orders.create_order(session, actor, appt.id)
     total = order_totals.order_total(order)
@@ -1991,20 +1993,11 @@ def test_reabrir_e_refechar_com_novo_sale_date_atualiza_a_competencia(org_sessio
     assert order_totals.sale_competence(refeito).date() == date_type(2026, 9, 21)
 
 
-def test_fechamento_consolidado_nunca_aceita_sale_date_nesta_versao(org_session):
-    """Decisão explícita do pedido: "se isso tornar a UX do consolidado
-    excessivamente complexa, mantenha o fechamento consolidado sem
-    override nesta primeira versão". `ConsolidatedOrderClose` não tem
-    NENHUM campo de data — não é possível regularizar comandas pelo
-    fechamento consolidado nesta versão, só pelo individual."""
-    from nexasalon_api.schemas.order import ConsolidatedOrderClose
-
-    assert "sale_date" not in ConsolidatedOrderClose.model_fields
-
-    session, org_id = org_session
-    actor = _actor(session, org_id)
+def _two_order_consolidated_fixture(session, org_id, actor, register):
+    """Helper compartilhado pelos testes de `close_orders_consolidated`
+    abaixo — duas comandas da MESMA cliente, prontas pro fechamento em
+    lote."""
     appt1, branch, prof, client = _finished_appointment_with_two_services(session, org_id, actor)
-    register = _open_register(session, actor)
     order1 = orders.create_order(session, actor, appt1.id)
 
     svc = _service(session, org_id, name="Escova", duration=30, price=Decimal("80.00"))
@@ -2019,6 +2012,17 @@ def test_fechamento_consolidado_nunca_aceita_sale_date_nesta_versao(org_session)
     appt2.status = AppointmentStatus.FINISHED
     session.flush()
     order2 = orders.create_order(session, actor, appt2.id)
+    return order1, order2
+
+
+def test_fechamento_consolidado_sem_sale_dates_preserva_competencia_individual(org_session):
+    """Lote sem NENHUM ajuste de competência (`sale_dates={}`, o
+    default) — todas as comandas do lote preservam `created_at` como
+    competência, exatamente como hoje."""
+    session, org_id = org_session
+    actor = _actor(session, org_id, permissions=_ALL_AGENDA_PERMS | {"orders.edit_sale_date"})
+    register = _open_register(session, actor)
+    order1, order2 = _two_order_consolidated_fixture(session, org_id, actor, register)
 
     closed = orders.close_orders_consolidated(
         session, actor, order1.id,
@@ -2031,6 +2035,113 @@ def test_fechamento_consolidado_nunca_aceita_sale_date_nesta_versao(org_session)
         assert order.sale_competence_override is None
 
 
+def test_fechamento_consolidado_com_sale_dates_parcial_ajusta_so_a_comanda_informada(org_session):
+    """Correção #3 do pedido: a competência é individual por padrão —
+    um `sale_dates` cobrindo SÓ uma das duas comandas do lote ajusta
+    SÓ aquela; a outra preserva `created_at` intocado. Nenhuma data
+    única é aplicada ao lote inteiro automaticamente."""
+    from datetime import date as date_type
+
+    session, org_id = org_session
+    actor = _actor(session, org_id, permissions=_ALL_AGENDA_PERMS | {"orders.edit_sale_date"})
+    register = _open_register(session, actor)
+    order1, order2 = _two_order_consolidated_fixture(session, org_id, actor, register)
+
+    closed = orders.close_orders_consolidated(
+        session, actor, order1.id,
+        ConsolidatedOrderClose(
+            order_ids=[order1.id, order2.id],
+            payments=[PaymentCreate(method=PaymentMethod.PIX, amount=Decimal("460.00"), cash_register_id=register.id)],
+            sale_dates={order1.id: date_type(2026, 9, 20)},
+        ),
+    )
+    by_id = {o.id: o for o in closed}
+    assert order_totals.sale_competence(by_id[order1.id]).date() == date_type(2026, 9, 20)
+    assert by_id[order2.id].sale_competence_override is None
+
+    logs = session.query(AuditLog).filter(
+        AuditLog.organization_id == org_id, AuditLog.entity_type == "order",
+        AuditLog.entity_id.in_([order1.id, order2.id]),
+    ).all()
+    log_by_order = {log.entity_id: log for log in logs if log.new_values.get("change_type") == "consolidated_close"}
+    assert log_by_order[order1.id].new_values["sale_competence_override_reason"] == (
+        "regularizacao_manual_no_fechamento_consolidado"
+    )
+    assert "sale_competence_override" not in log_by_order[order2.id].new_values
+
+
+def test_fechamento_consolidado_sale_dates_exige_permissao_mesmo_com_payments_register(org_session):
+    """Mesma lacuna fechada em `close_order` — ter permissão pra
+    registrar pagamento/fechar comanda NUNCA basta pra alterar a
+    competência financeira. Sem `orders.edit_sale_date`, `sale_dates`
+    não-vazio é recusado, mesmo que o resto do payload seja válido."""
+    from datetime import date as date_type
+
+    session, org_id = org_session
+    actor = _actor(session, org_id, permissions=_ALL_AGENDA_PERMS)  # sem orders.edit_sale_date
+    register = _open_register(session, actor)
+    order1, order2 = _two_order_consolidated_fixture(session, org_id, actor, register)
+
+    with pytest.raises(ForbiddenError):
+        orders.close_orders_consolidated(
+            session, actor, order1.id,
+            ConsolidatedOrderClose(
+                order_ids=[order1.id, order2.id],
+                payments=[PaymentCreate(method=PaymentMethod.PIX, amount=Decimal("460.00"), cash_register_id=register.id)],
+                sale_dates={order1.id: date_type(2026, 9, 20)},
+            ),
+        )
+    session.rollback()
+
+
+def test_fechamento_consolidado_sale_dates_com_order_id_fora_do_lote_e_erro(org_session):
+    """`sale_dates` só pode referenciar comandas que de fato fazem parte
+    deste fechamento — uma chave estranha ao lote é erro de validação,
+    nunca ignorada silenciosamente."""
+    from datetime import date as date_type
+
+    session, org_id = org_session
+    actor = _actor(session, org_id, permissions=_ALL_AGENDA_PERMS | {"orders.edit_sale_date"})
+    register = _open_register(session, actor)
+    order1, order2 = _two_order_consolidated_fixture(session, org_id, actor, register)
+
+    with pytest.raises(ValidationDomainError):
+        orders.close_orders_consolidated(
+            session, actor, order1.id,
+            ConsolidatedOrderClose(
+                order_ids=[order1.id, order2.id],
+                payments=[PaymentCreate(method=PaymentMethod.PIX, amount=Decimal("460.00"), cash_register_id=register.id)],
+                sale_dates={uuid.uuid4(): date_type(2026, 9, 20)},
+            ),
+        )
+    session.rollback()
+
+
+def test_fechar_comanda_sale_date_exige_permissao_mesmo_com_payments_register(org_session):
+    """`close_order` individual — mesma trava. Um ator com `payments.
+    register` mas SEM `orders.edit_sale_date` não consegue alterar a
+    competência pela API/service, mesmo conseguindo fechar a comanda
+    normalmente sem `sale_date`."""
+    from datetime import date as date_type
+
+    session, org_id = org_session
+    actor = _actor(session, org_id, permissions=_ALL_AGENDA_PERMS)  # sem orders.edit_sale_date
+    appt, *_ = _finished_appointment_with_two_services(session, org_id, actor)
+    order = orders.create_order(session, actor, appt.id)
+    total = order_totals.order_total(order)
+    register = _open_register(session, actor)
+
+    with pytest.raises(ForbiddenError):
+        orders.close_order(
+            session, actor, order.id,
+            OrderClose(
+                payments=[PaymentCreate(method=PaymentMethod.PIX, amount=total, cash_register_id=register.id)],
+                sale_date=date_type(2026, 9, 20),
+            ),
+        )
+    session.rollback()
+
+
 def test_multiplas_formas_de_pagamento_no_fechamento_regularizado(org_session):
     """Pagamento misto (Pix + Crédito) numa comanda regularizada — os
     DOIS `Payment` nascem com o mesmo `created_at` real (o momento do
@@ -2039,7 +2150,7 @@ def test_multiplas_formas_de_pagamento_no_fechamento_regularizado(org_session):
     from datetime import date as date_type
 
     session, org_id = org_session
-    actor = _actor(session, org_id)
+    actor = _actor(session, org_id, permissions=_ALL_AGENDA_PERMS | {"orders.edit_sale_date"})
     appt, *_ = _finished_appointment_with_two_services(session, org_id, actor)
     order = orders.create_order(session, actor, appt.id)
     register = _open_register(session, actor)
