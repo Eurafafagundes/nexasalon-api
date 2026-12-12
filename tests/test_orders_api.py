@@ -7,10 +7,11 @@ funciona passando pela API real, e que as permissions são de fato
 exigidas por rota."""
 import uuid
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from nexasalon_api.core.actor import ActorContext
 from nexasalon_api.core.db import SessionLocal
+from nexasalon_api.core.db import engine as db_engine
 from nexasalon_api.models.identity import User
 
 _START_A = "2026-08-13T14:00:00-03:00"  # quinta-feira
@@ -657,3 +658,99 @@ def test_appointment_starts_at_nunca_derruba_a_comanda_quando_ator_nao_ve_a_agen
     resp_by_appt = c.get(f"/api/v1/orders/by-appointment/{appt['id']}")
     assert resp_by_appt.status_code == 200, resp_by_appt.text
     assert resp_by_appt.json()["appointment_starts_at"] is None
+
+
+class _AppointmentStartsAtBatchQueryCounter:
+    """Conta quantas vezes a query em lote de `Appointment.starts_at`
+    (`orders.py::list_orders`) chega a executar de verdade no banco —
+    via `before_cursor_execute`. Prova que `GET /orders` busca os
+    `starts_at` de TODAS as comandas da página em UMA query só, nunca
+    uma por comanda (N+1)."""
+
+    def __init__(self):
+        self.count = 0
+
+    def __call__(self, conn, cursor, statement, parameters, context, executemany):
+        lowered = statement.lower()
+        if "from appointments" in lowered and "starts_at" in lowered and "orders" not in lowered:
+            self.count += 1
+
+
+def test_appointment_starts_at_na_listagem_sem_n_mais_1(client_as, org_a_actor):
+    """`GET /orders` (seção 1, cards de "Comandas Abertas") precisa
+    popular `appointment_starts_at` pra TODAS as comandas da página —
+    gap real encontrado nesta auditoria: só os endpoints de item único
+    (`create_order`/`get_order`/`get_order_by_appointment`) populavam
+    esse campo; `list_orders` devolvia sempre `None`."""
+    c = client_as(org_a_actor)
+    appt1 = _setup_finished_appointment(c, start_at="2026-08-13T10:00:00-03:00")
+    client_id = appt1["client_id"]
+    appt2 = _setup_finished_appointment(c, client_id=client_id, start_at="2026-08-13T14:00:00-03:00")
+    appt3 = _setup_finished_appointment(c, client_id=client_id, start_at="2026-08-13T16:00:00-03:00")
+    for appt in (appt1, appt2, appt3):
+        _open_register_for(c, appt["branch_id"])
+
+    order1 = c.post("/api/v1/orders", json={"appointment_id": appt1["id"]}).json()
+    order2 = c.post("/api/v1/orders", json={"appointment_id": appt2["id"]}).json()
+    order3 = c.post("/api/v1/orders", json={"appointment_id": appt3["id"]}).json()
+
+    counter = _AppointmentStartsAtBatchQueryCounter()
+    event.listen(db_engine, "before_cursor_execute", counter)
+    try:
+        resp = c.get("/api/v1/orders", params={"status": "open"})
+    finally:
+        event.remove(db_engine, "before_cursor_execute", counter)
+
+    assert resp.status_code == 200, resp.text
+    by_id = {o["id"]: o for o in resp.json()}
+    assert by_id[order1["id"]]["appointment_starts_at"] == appt1["items"][0]["start_at"]
+    assert by_id[order2["id"]]["appointment_starts_at"] == appt2["items"][0]["start_at"]
+    assert by_id[order3["id"]]["appointment_starts_at"] == appt3["items"][0]["start_at"]
+    # 3 comandas na página — UMA query em lote, nunca 3.
+    assert counter.count == 1
+
+
+def test_appointment_starts_at_na_listagem_isolado_por_organizacao(client_as, org_a_actor, org_b_actor):
+    """A busca em lote de `Appointment.starts_at` dentro de `list_orders`
+    é escopada por `organization_id` do PRÓPRIO ator — uma comanda de
+    outra organização nunca aparece na listagem (nem vaza `starts_at`
+    de agendamento de outro tenant)."""
+    c_a = client_as(org_a_actor)
+    appt_a = _setup_finished_appointment(c_a)
+    _open_register_for(c_a, appt_a["branch_id"])
+    c_a.post("/api/v1/orders", json={"appointment_id": appt_a["id"]}).json()
+
+    c_b = client_as(org_b_actor)
+    resp_b = c_b.get("/api/v1/orders", params={"status": "open"})
+    assert resp_b.status_code == 200, resp_b.text
+    assert resp_b.json() == []
+
+
+def test_sale_date_isolamento_multi_tenant_outro_tenant_nao_altera_competencia(client_as, org_a_actor, org_b_actor):
+    """`org_b_actor` tem TODAS as permissions (inclusive
+    `orders.edit_sale_date` de fábrica, ver `seed_organization`), mas de
+    OUTRA organização — nunca deve conseguir fechar NEM alterar a
+    competência de uma comanda que pertence à organização de
+    `org_a_actor`, seja no close individual ou no consolidado."""
+    c_a = client_as(org_a_actor)
+    order, register = _open_order_ready_to_close(c_a)
+
+    c_b = client_as(org_b_actor)
+    resp = c_b.post(
+        f"/api/v1/orders/{order['id']}/close",
+        json={
+            "payments": [{"method": "pix", "amount": order["total"], "cash_register_id": register["id"]}],
+            "sale_date": "2026-01-01",
+        },
+    )
+    assert resp.status_code in (403, 404), resp.text
+
+    resp_consolidated = c_b.post(
+        f"/api/v1/orders/{order['id']}/close-consolidated",
+        json={
+            "order_ids": [order["id"]],
+            "payments": [{"method": "pix", "amount": order["total"], "cash_register_id": register["id"]}],
+            "sale_dates": {order["id"]: "2026-01-01"},
+        },
+    )
+    assert resp_consolidated.status_code in (403, 404), resp_consolidated.text
