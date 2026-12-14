@@ -29,15 +29,26 @@ import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from nexasalon_api.models.enums import CardBrand, PaymentFeeStatus, PaymentMethod
-from nexasalon_api.models.order import Payment
-from nexasalon_api.repositories import payment_fee_rule_repo
+from nexasalon_api.core.actor import ActorContext
+from nexasalon_api.models.enums import AuditAction, CardBrand, PaymentFeeStatus, PaymentMethod
+from nexasalon_api.models.order import Payment, PaymentFeeRule
+from nexasalon_api.repositories import audit_log_repo, payment_fee_rule_repo
 
 _CARD_METHODS = frozenset({PaymentMethod.DEBIT, PaymentMethod.CREDIT})
 
 _CENTS = Decimal("0.01")
+
+
+def _calculate_fee(amount: Decimal, fee_percent: Decimal) -> tuple[Decimal, Decimal]:
+    """Única fórmula de taxa/líquido do sistema — `resolve_fee` (venda
+    nova) e `regularize_unconfigured_for_rule` (backfill pontual, ver
+    abaixo) chamam exclusivamente esta função, nunca reimplementam a
+    conta, pra nunca arredondar diferente em dois lugares."""
+    fee_amount = (amount * fee_percent / Decimal("100")).quantize(_CENTS)
+    return fee_amount, amount - fee_amount
 
 
 @dataclass(frozen=True)
@@ -111,8 +122,7 @@ def resolve_fee(
     # segue a MESMA convenção já adotada no projeto (`.quantize(Decimal("0.01"))`,
     # sem `rounding=` explícito — usa o contexto decimal padrão do
     # processo, ROUND_HALF_EVEN, ver `services/dashboard.py`).
-    fee_amount = (amount * rule.fee_percent / Decimal("100")).quantize(_CENTS)
-    net_amount = amount - fee_amount
+    fee_amount, net_amount = _calculate_fee(amount, rule.fee_percent)
 
     return FeeResolution(
         payment_fee_rule_id=rule.id,
@@ -163,3 +173,74 @@ def breakdown_for_display(payment: Payment) -> PaymentFeeBreakdown:
             fee_status=status, fee_amount=payment.fee_amount_snapshot, net_amount=payment.net_amount_snapshot
         )
     return PaymentFeeBreakdown(fee_status=PaymentFeeStatus.UNCONFIGURED, fee_amount=None, net_amount=None)
+
+
+def regularize_unconfigured_for_rule(session: Session, actor: ActorContext, rule: PaymentFeeRule) -> list[Payment]:
+    """Chamada só por `payment_fee_rules.create_rule` (regra NOVA),
+    nunca por `update_rule`/`set_rule_active` — alcança exclusivamente
+    `Payment` que NUNCA tiveram nenhuma regra (`fee_status ==
+    UNCONFIGURED` explícito). Histórico com `fee_status IS NULL`
+    (pré-migration 0034) nunca entra aqui — continua preservado "pra
+    sempre", como já documentado acima; `update_rule`/`set_rule_active`
+    continuam sem nenhum efeito retroativo sobre venda já resolvida
+    (`CALCULATED`) — esta função só resolve o que nunca tinha sido
+    resolvido, nunca recalcula o que já tinha taxa.
+
+    Mesmo filtro de `resolve_fee` (organização + forma + bandeira +
+    parcelas — parcela alvo 1 cobre tanto `NULL` quanto `1` explícito,
+    mesma normalização "parcelas ausentes = à vista") + `reversed_at IS
+    NULL` (pagamento estornado nunca é regularizado — não participa de
+    nenhum indicador mesmo estando com `fee_status=UNCONFIGURED`).
+
+    Roda DENTRO da mesma transação de `create_rule` — nunca comita
+    sozinha; se a criação da regra for desfeita, a regularização desfaz
+    junto. `.with_for_update()` tranca as linhas selecionadas pra
+    sempre que duas requisições concorrentes caírem na mesma combinação
+    (teoricamente impossível hoje, já que `create_rule` recusa regra
+    duplicada antes de chegar aqui — mantido mesmo assim por segurança).
+    Idempotente por construção: rodar de novo pra MESMA regra nunca
+    encontra nenhum `Payment` ainda `UNCONFIGURED` nessa combinação (já
+    viraram `CALCULATED` na primeira vez)."""
+    installments_condition = (
+        (Payment.installments.is_(None)) | (Payment.installments == 1)
+        if rule.installments == 1
+        else Payment.installments == rule.installments
+    )
+    payments = list(
+        session.scalars(
+            select(Payment)
+            .where(
+                Payment.organization_id == actor.organization_id,
+                Payment.fee_status == PaymentFeeStatus.UNCONFIGURED,
+                Payment.method == rule.method,
+                Payment.card_brand == rule.card_brand,
+                installments_condition,
+                Payment.reversed_at.is_(None),
+            )
+            .with_for_update()
+        ).all()
+    )
+
+    for payment in payments:
+        fee_amount, net_amount = _calculate_fee(payment.amount, rule.fee_percent)
+        payment.fee_status = PaymentFeeStatus.CALCULATED
+        payment.fee_percent_snapshot = rule.fee_percent
+        payment.fee_amount_snapshot = fee_amount
+        payment.net_amount_snapshot = net_amount
+        payment.payment_fee_rule_id = rule.id
+        audit_log_repo.create(
+            session,
+            organization_id=actor.organization_id,
+            user_id=actor.user_id,
+            entity_type="payment",
+            entity_id=payment.id,
+            action=AuditAction.UPDATE,
+            old_values={"fee_status": "unconfigured"},
+            new_values={
+                "fee_status": "calculated",
+                "fee_percent": str(rule.fee_percent),
+                "payment_fee_rule_id": str(rule.id),
+                "change_type": "fee_regularized_on_rule_created",
+            },
+        )
+    return payments

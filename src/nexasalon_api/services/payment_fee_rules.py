@@ -22,6 +22,7 @@ from nexasalon_api.schemas.payment_fee_rule import (
     PaymentFeeRuleCreate,
     PaymentFeeRuleUpdate,
 )
+from nexasalon_api.services import payment_fees
 
 _ENTITY_TYPE = "payment_fee_rule"
 
@@ -76,6 +77,12 @@ def create_rule(session: Session, actor: ActorContext, data: PaymentFeeRuleCreat
         entity_type=_ENTITY_TYPE, entity_id=rule.id, action=AuditAction.CREATE,
         new_values=_audit_values(rule),
     )
+    # Combinação (forma+bandeira+parcelas) ser NOVA pra esta organização
+    # significa que pode já existir pagamento `UNCONFIGURED` esperando
+    # exatamente essa regra — regulariza na mesma transação (ver
+    # docstring de `payment_fees.regularize_unconfigured_for_rule` pro
+    # porquê isso NUNCA se aplica a `update_rule`/`set_rule_active`).
+    payment_fees.regularize_unconfigured_for_rule(session, actor, rule)
     return rule
 
 

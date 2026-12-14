@@ -842,3 +842,318 @@ def test_fechamento_consolidado_usa_a_mesma_logica_de_taxa(org_session):
         # cada Payment resolve a taxa sobre o PRÓPRIO valor pós-split.
         expected_fee = (payment.amount * Decimal("2.99") / Decimal("100")).quantize(Decimal("0.01"))
         assert payment.fee_amount_snapshot == expected_fee
+
+
+# ---------------------------------------------------------------------
+# Regularização retroativa ao cadastrar regra nova — achado real de
+# produção (alerta "N recebimentos com taxa pendente" persistindo no
+# Extrato mesmo depois da bandeira ser configurada, porque pagamento
+# UNCONFIGURED nunca era reavaliado). `create_rule` passou a chamar
+# `payment_fees.regularize_unconfigured_for_rule` na mesma transação —
+# só pra pagamento que NUNCA teve nenhuma regra, nunca pra recalcular o
+# que já tinha taxa (`update_rule`/`set_rule_active` continuam cobertos
+# pelos testes acima, sem nenhuma mudança de comportamento).
+# ---------------------------------------------------------------------
+
+
+def test_cadastrar_regra_regulariza_pagamento_unconfigured_existente(org_session):
+    from nexasalon_api.services import payment_fees
+
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    appt, _branch, client = _finished_appointment(session, org_id, actor, price=Decimal("780.00"))
+    order = orders.create_order(session, actor, appt.id)
+    register = _open_register(session, actor)
+    orders.close_order(
+        session, actor, order.id,
+        OrderClose(payments=[
+            PaymentCreate(method=PaymentMethod.CREDIT, amount=Decimal("780.00"), card_brand=CardBrand.ELO, installments=2, cash_register_id=register.id)
+        ]),
+    )
+    session.refresh(order)
+    payment = order.payments[0]
+    assert payment.fee_status == PaymentFeeStatus.UNCONFIGURED  # pendente, como no caso real (Elo 2x).
+
+    rule = _create_rule(session, org_id, method=PaymentMethod.CREDIT, card_brand=CardBrand.ELO, installments=2, fee_percent=Decimal("3.67"), actor=actor)
+    session.refresh(payment)
+
+    assert payment.fee_status == PaymentFeeStatus.CALCULATED
+    assert payment.fee_percent_snapshot == Decimal("3.67")
+    assert payment.fee_amount_snapshot == Decimal("28.63")  # 780 * 3.67% = 28,626 -> 28,63.
+    assert payment.net_amount_snapshot == Decimal("751.37")
+    assert payment.payment_fee_rule_id == rule.id
+    # Mesma fórmula de `resolve_fee` — nunca uma segunda conta.
+    expected_fee, expected_net = payment_fees._calculate_fee(Decimal("780.00"), Decimal("3.67"))
+    assert payment.fee_amount_snapshot == expected_fee
+    assert payment.net_amount_snapshot == expected_net
+
+
+def test_regularizacao_respeita_parcelas_diferentes_da_mesma_bandeira(org_session):
+    """Elo 1x e Elo 2x são combinações DIFERENTES — cadastrar a regra de
+    1x não pode regularizar um pagamento 2x pendente, e vice-versa."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    appt, _branch, client = _finished_appointment(session, org_id, actor, price=Decimal("260.00"))
+    order = orders.create_order(session, actor, appt.id)
+    register = _open_register(session, actor)
+    orders.close_order(
+        session, actor, order.id,
+        OrderClose(payments=[
+            PaymentCreate(method=PaymentMethod.CREDIT, amount=Decimal("260.00"), card_brand=CardBrand.ELO, installments=2, cash_register_id=register.id)
+        ]),
+    )
+    session.refresh(order)
+    payment = order.payments[0]
+
+    # Cadastra Elo 1x — parcelamento diferente, não deve tocar no 2x pendente.
+    _create_rule(session, org_id, method=PaymentMethod.CREDIT, card_brand=CardBrand.ELO, installments=1, fee_percent=Decimal("3.22"), actor=actor)
+    session.refresh(payment)
+    assert payment.fee_status == PaymentFeeStatus.UNCONFIGURED
+
+    # Agora cadastra Elo 2x — aí sim regulariza.
+    _create_rule(session, org_id, method=PaymentMethod.CREDIT, card_brand=CardBrand.ELO, installments=2, fee_percent=Decimal("3.67"), actor=actor)
+    session.refresh(payment)
+    assert payment.fee_status == PaymentFeeStatus.CALCULATED
+    assert payment.fee_percent_snapshot == Decimal("3.67")
+
+
+def test_regularizacao_nunca_toca_pagamento_ja_calculado(org_session):
+    """Pagamento que já está `CALCULATED` (mesmo que por algum motivo
+    anterior a este pipeline) nunca é regravado quando uma regra
+    correspondente é cadastrada — o filtro é `fee_status ==
+    UNCONFIGURED` exato, nunca "combinação bate, pode sobrescrever".
+
+    Nota: não dá pra simular isto via "desativar + criar regra nova
+    pra mesma combinação", porque a constraint única de
+    `payment_fee_rules` (organização+forma+bandeira+parcelas) cobre
+    TODAS as linhas, ativas ou não — `create_rule` nem chega a rodar o
+    backfill nesse caso (acha vazia direto no banco). Por isso o
+    cenário aqui usa mutação direta (mesmo padrão de
+    `test_pagamento_historico_sem_snapshot_continua_valido`) só pra
+    isolar a condição do filtro, sem depender de um caminho que o
+    próprio banco já impede."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    appt, _branch, client = _finished_appointment(session, org_id, actor, price=Decimal("500.00"))
+    order = orders.create_order(session, actor, appt.id)
+    register = _open_register(session, actor)
+    orders.close_order(
+        session, actor, order.id,
+        OrderClose(payments=[
+            PaymentCreate(method=PaymentMethod.CREDIT, amount=Decimal("500.00"), card_brand=CardBrand.ELO, installments=1, cash_register_id=register.id)
+        ]),
+    )
+    session.refresh(order)
+    payment = order.payments[0]
+    assert payment.fee_status == PaymentFeeStatus.UNCONFIGURED  # nenhuma regra ainda.
+
+    # Simula "já resolvido por outro caminho" antes da regra existir.
+    payment.fee_status = PaymentFeeStatus.CALCULATED
+    payment.fee_percent_snapshot = Decimal("1.00")
+    payment.fee_amount_snapshot = Decimal("5.00")
+    payment.net_amount_snapshot = Decimal("495.00")
+    session.flush()
+
+    new_rule = _create_rule(session, org_id, method=PaymentMethod.CREDIT, card_brand=CardBrand.ELO, installments=1, fee_percent=Decimal("5.00"), actor=actor)
+    session.refresh(payment)
+
+    # Permanece exatamente como estava — nunca migra pra regra nova.
+    assert payment.fee_percent_snapshot == Decimal("1.00")
+    assert payment.fee_amount_snapshot == Decimal("5.00")
+    assert payment.payment_fee_rule_id != new_rule.id
+
+
+def test_regularizacao_ignora_pagamento_estornado(org_session):
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    appt, _branch, client = _finished_appointment(session, org_id, actor, price=Decimal("210.00"))
+    order = orders.create_order(session, actor, appt.id)
+    register = _open_register(session, actor)
+    orders.close_order(
+        session, actor, order.id,
+        OrderClose(payments=[
+            PaymentCreate(method=PaymentMethod.CREDIT, amount=Decimal("210.00"), card_brand=CardBrand.ELO, installments=1, cash_register_id=register.id)
+        ]),
+    )
+    session.refresh(order)
+    payment = order.payments[0]
+    # Simula estorno direto no dado (mesmo padrão de reopen_order) — sem
+    # exercitar o fluxo completo de reabertura, que é irrelevante aqui.
+    payment.reversed_at = datetime.now(timezone.utc)
+    session.flush()
+
+    _create_rule(session, org_id, method=PaymentMethod.CREDIT, card_brand=CardBrand.ELO, installments=1, fee_percent=Decimal("3.22"), actor=actor)
+    session.refresh(payment)
+
+    assert payment.fee_status == PaymentFeeStatus.UNCONFIGURED  # pagamento estornado nunca é regularizado.
+    assert payment.fee_percent_snapshot is None
+
+
+def test_regularizacao_ignora_pagamento_historico_sem_fee_status(org_session):
+    """`fee_status IS NULL` (pré-migration 0034) continua preservado
+    "pra sempre" — cadastrar regra nova nunca o transforma em CALCULATED."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    appt, _branch, client = _finished_appointment(session, org_id, actor, price=Decimal("400.00"))
+    order = orders.create_order(session, actor, appt.id)
+    register = _open_register(session, actor)
+    orders.close_order(
+        session, actor, order.id,
+        OrderClose(payments=[
+            PaymentCreate(method=PaymentMethod.CREDIT, amount=Decimal("400.00"), card_brand=CardBrand.ELO, installments=1, cash_register_id=register.id)
+        ]),
+    )
+    session.refresh(order)
+    payment = order.payments[0]
+    payment.fee_status = None
+    payment.fee_percent_snapshot = None
+    payment.fee_amount_snapshot = None
+    payment.net_amount_snapshot = None
+    payment.payment_fee_rule_id = None
+    session.flush()
+
+    _create_rule(session, org_id, method=PaymentMethod.CREDIT, card_brand=CardBrand.ELO, installments=1, fee_percent=Decimal("3.22"), actor=actor)
+    session.refresh(payment)
+
+    assert payment.fee_status is None
+    assert payment.fee_amount_snapshot is None
+
+
+def test_regularizacao_gera_audit_log_por_pagamento(org_session):
+    from nexasalon_api.repositories import audit_log_repo
+
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    appt, _branch, client = _finished_appointment(session, org_id, actor, price=Decimal("230.00"))
+    order = orders.create_order(session, actor, appt.id)
+    register = _open_register(session, actor)
+    orders.close_order(
+        session, actor, order.id,
+        OrderClose(payments=[
+            PaymentCreate(method=PaymentMethod.CREDIT, amount=Decimal("230.00"), card_brand=CardBrand.ELO, installments=1, cash_register_id=register.id)
+        ]),
+    )
+    session.refresh(order)
+    payment = order.payments[0]
+
+    rule = _create_rule(session, org_id, method=PaymentMethod.CREDIT, card_brand=CardBrand.ELO, installments=1, fee_percent=Decimal("3.22"), actor=actor)
+
+    logs = audit_log_repo.list_for_entity(session, org_id, "payment", payment.id)
+    assert len(logs) == 1
+    assert logs[0].action.value == "update"
+    assert logs[0].old_values == {"fee_status": "unconfigured"}
+    assert logs[0].new_values["fee_status"] == "calculated"
+    assert logs[0].new_values["payment_fee_rule_id"] == str(rule.id)
+    assert logs[0].new_values["change_type"] == "fee_regularized_on_rule_created"
+    # Nenhum dado de cliente/comanda no audit — só a mudança de taxa do pagamento.
+    assert "amount" not in logs[0].new_values
+
+
+def test_regularizacao_e_idempotente(org_session):
+    """Rodar a função de regularização de novo pra MESMA regra nunca
+    encontra nenhum pagamento ainda pendente nessa combinação — já
+    viraram CALCULATED na primeira chamada."""
+    from nexasalon_api.services import payment_fees
+
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    appt, _branch, client = _finished_appointment(session, org_id, actor, price=Decimal("130.00"))
+    order = orders.create_order(session, actor, appt.id)
+    register = _open_register(session, actor)
+    orders.close_order(
+        session, actor, order.id,
+        OrderClose(payments=[
+            PaymentCreate(method=PaymentMethod.CREDIT, amount=Decimal("130.00"), card_brand=CardBrand.ELO, installments=1, cash_register_id=register.id)
+        ]),
+    )
+    session.refresh(order)
+
+    rule = _create_rule(session, org_id, method=PaymentMethod.CREDIT, card_brand=CardBrand.ELO, installments=1, fee_percent=Decimal("3.22"), actor=actor)
+    second_run = payment_fees.regularize_unconfigured_for_rule(session, actor, rule)
+    assert second_run == []
+
+
+def test_regularizacao_isolada_por_organizacao(org_session):
+    """Cadastrar a regra na Org A nunca regulariza um pagamento
+    UNCONFIGURED da Org B, mesmo com a mesma combinação exata."""
+    session, org_id = org_session
+    actor_a = _actor(session, org_id)
+    appt_a, _b1, _c1 = _finished_appointment(session, org_id, actor_a, price=Decimal("300.00"), client_name="Cliente A")
+    order_a = orders.create_order(session, actor_a, appt_a.id)
+    register_a = _open_register(session, actor_a)
+    orders.close_order(
+        session, actor_a, order_a.id,
+        OrderClose(payments=[
+            PaymentCreate(method=PaymentMethod.CREDIT, amount=Decimal("300.00"), card_brand=CardBrand.ELO, installments=1, cash_register_id=register_a.id)
+        ]),
+    )
+    session.refresh(order_a)
+    payment_a = order_a.payments[0]
+    session.commit()
+
+    org_b_id = uuid.uuid4()
+    with SessionLocal() as session_b:
+        session_b.execute(text("SELECT set_config('app.current_org_id', :oid, false)"), {"oid": str(org_b_id)})
+        session_b.add(Organization(id=org_b_id, name="Org B Regularização", slug=f"org-b-reg-{org_b_id.hex[:8]}"))
+        session_b.flush()
+        actor_b = _actor(session_b, org_b_id)
+        appt_b, _b2, _c2 = _finished_appointment(session_b, org_b_id, actor_b, price=Decimal("300.00"), client_name="Cliente B")
+        order_b = orders.create_order(session_b, actor_b, appt_b.id)
+        register_b = _open_register(session_b, actor_b)
+        orders.close_order(
+            session_b, actor_b, order_b.id,
+            OrderClose(payments=[
+                PaymentCreate(method=PaymentMethod.CREDIT, amount=Decimal("300.00"), card_brand=CardBrand.ELO, installments=1, cash_register_id=register_b.id)
+            ]),
+        )
+        session_b.refresh(order_b)
+        # Regra cadastrada na Org A, DEPOIS do pagamento pendente da Org B existir.
+        # Reaplica o `set_config` em `session` — o commit acima devolveu a
+        # conexão física ao pool; a próxima operação pode pegar outra
+        # conexão do pool, sem o GUC de sessão definido (mesmo motivo já
+        # documentado nos testes de isolamento que fazem `session.commit()`
+        # acima: eles nunca reusam a sessão pra outra escrita depois).
+        session.execute(text("SELECT set_config('app.current_org_id', :oid, false)"), {"oid": str(org_id)})
+        _create_rule(session, org_id, method=PaymentMethod.CREDIT, card_brand=CardBrand.ELO, installments=1, fee_percent=Decimal("3.22"), actor=actor_a)
+        session_b.refresh(order_b)
+        assert order_b.payments[0].fee_status == PaymentFeeStatus.UNCONFIGURED  # RLS — nunca enxerga a regra de A.
+        session_b.rollback()
+
+    session.refresh(payment_a)
+    assert payment_a.fee_status == PaymentFeeStatus.CALCULATED  # a própria Org A foi regularizada normalmente.
+
+
+def test_regularizacao_preserva_bruto_data_caixa_e_comissao(org_session):
+    """Regularizar a taxa nunca muda valor bruto, data de criação/
+    fechamento, o resumo do caixa (que lê `Payment.amount` bruto) nem a
+    comissão (que não depende de `fee_status`)."""
+    session, org_id = org_session
+    actor = _actor(session, org_id)
+    appt, _branch, client = _finished_appointment(session, org_id, actor, price=Decimal("700.00"))
+    order = orders.create_order(session, actor, appt.id)
+    register = _open_register(session, actor)
+    orders.close_order(
+        session, actor, order.id,
+        OrderClose(payments=[
+            PaymentCreate(method=PaymentMethod.CREDIT, amount=Decimal("700.00"), card_brand=CardBrand.ELO, installments=3, cash_register_id=register.id)
+        ]),
+    )
+    session.refresh(order)
+    payment = order.payments[0]
+    amount_before = payment.amount
+    created_at_before = payment.created_at
+    order_created_at_before = order.created_at
+    order_closed_at_before = order.closed_at
+    summary_before = cash_register.get_register_summary(session, actor, register.id)
+
+    _create_rule(session, org_id, method=PaymentMethod.CREDIT, card_brand=CardBrand.ELO, installments=3, fee_percent=Decimal("3.67"), actor=actor)
+    session.refresh(payment)
+    session.refresh(order)
+    summary_after = cash_register.get_register_summary(session, actor, register.id)
+
+    assert payment.amount == amount_before
+    assert payment.created_at == created_at_before
+    assert order.created_at == order_created_at_before
+    assert order.closed_at == order_closed_at_before
+    assert summary_after.total_revenue == summary_before.total_revenue
+    assert summary_after.expected_cash_balance == summary_before.expected_cash_balance
