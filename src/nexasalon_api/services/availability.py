@@ -128,6 +128,7 @@ def working_windows_utc(
     session: Session, organization_id: uuid.UUID, professional_id: uuid.UUID, target_date: date_type, tz: ZoneInfo
 ) -> list[tuple[datetime, datetime]]:
     from nexasalon_api.repositories import working_hours_repo
+    from nexasalon_api.services.business_hours import local_end
 
     our_weekday = (target_date.weekday() + 1) % 7  # Python Mon=0..Sun=6 -> 0=domingo..6=sábado
     rows = working_hours_repo.list_for_professional(session, organization_id, professional_id)
@@ -136,7 +137,7 @@ def working_windows_utc(
         if not wh.is_active or wh.weekday != our_weekday:
             continue
         start_local = datetime.combine(target_date, wh.start_time, tzinfo=tz)
-        end_local = datetime.combine(target_date, wh.end_time, tzinfo=tz)
+        end_local = local_end(target_date, wh.end_time, tz)
         windows.append((start_local, end_local))
     windows.sort(key=lambda w: w[0])
     return windows

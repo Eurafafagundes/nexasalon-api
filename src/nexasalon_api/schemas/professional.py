@@ -52,7 +52,7 @@ class WorkingHourItem(BaseModel):
 
     @model_validator(mode="after")
     def _check_order(self) -> "WorkingHourItem":
-        if self.start_time >= self.end_time:
+        if self.start_time == self.end_time or (self.end_time != time.min and self.start_time > self.end_time):
             raise ValueError("start_time deve ser menor que end_time")
         return self
 

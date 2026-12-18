@@ -3,6 +3,7 @@ pilha inteira (rota -> require_permission/require_any_permission ->
 service -> repository -> trigger do banco), diferente de
 `test_appointments.py`/`test_agenda.py`, que vão direto no service."""
 import uuid
+from datetime import datetime
 
 from sqlalchemy import text
 
@@ -426,7 +427,7 @@ def test_mover_horario_do_item_via_http_drag_and_drop(client_as, org_a_actor):
         json={"start_at": "2026-08-13T16:00:00-03:00"},
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["items"][0]["start_at"].startswith("2026-08-13T19:00:00")
+    assert datetime.fromisoformat(resp.json()["items"][0]["start_at"]) == datetime.fromisoformat("2026-08-13T16:00:00-03:00")
 
 
 def test_permissao_agenda_edit_e_exigida_para_editar_item(client_as, org_a_actor):

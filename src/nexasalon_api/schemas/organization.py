@@ -152,7 +152,7 @@ class BusinessHourItem(BaseModel):
         if self.is_open:
             if self.start_time is None or self.end_time is None:
                 raise ValueError("Informe o horário de abertura e fechamento.")
-            if self.start_time >= self.end_time:
+            if self.start_time == self.end_time or (self.end_time != time.min and self.start_time > self.end_time):
                 raise ValueError("O horário de abertura deve ser menor que o de fechamento.")
         else:
             self.start_time = None

@@ -18,6 +18,7 @@ from nexasalon_api.api.deps import (
 from nexasalon_api.core.config import settings
 from nexasalon_api.core.exceptions import UnauthorizedError
 from nexasalon_api.repositories import (
+    branch_repo,
     customer_account_repo,
     professional_repo,
     service_repo,
@@ -64,7 +65,12 @@ def _to_booking_read(session, organization_id: uuid.UUID, appointment) -> Public
 
 @router.get("", response_model=PublicOrganizationRead, summary="Dados públicos da organização")
 def get_organization(ctx: PublicBookingContext = Depends(get_public_context)) -> PublicOrganizationRead:
-    return PublicOrganizationRead.model_validate(ctx.organization)
+    result = PublicOrganizationRead.model_validate(ctx.organization)
+    # Use the same first active branch as public availability, even for browsers abroad.
+    branches = branch_repo.list_all(ctx.session, ctx.organization.id)
+    if branches and branches[0].timezone:
+        result.timezone = branches[0].timezone
+    return result
 
 
 @router.get(

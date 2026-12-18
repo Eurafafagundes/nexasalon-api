@@ -103,7 +103,7 @@ class WorkingHours(Base, UUIDPKMixin, TimestampMixin):
     (almoço etc.) não vivem aqui, são ScheduleBlock."""
 
     __tablename__ = "working_hours"
-    __table_args__ = (CheckConstraint("start_time < end_time", name="start_before_end"),)
+    __table_args__ = (CheckConstraint("(start_time < end_time OR (end_time = TIME '00:00' AND start_time > TIME '00:00'))", name="start_before_end"),)
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False

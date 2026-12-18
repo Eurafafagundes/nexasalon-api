@@ -5,7 +5,7 @@ usado por Agenda interna, Novo Agendamento e Agendamento Online — nunca
 uma segunda lógica de agenda)."""
 import uuid
 from datetime import date as date_type
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
@@ -13,6 +13,13 @@ from sqlalchemy.orm import Session
 from nexasalon_api.repositories import business_hours_repo
 
 WEEKDAY_LABELS = ["domingo", "segunda", "terça", "quarta", "quinta", "sexta", "sábado"]
+
+
+def local_end(day: date_type, closing: time, tz: ZoneInfo) -> datetime:
+    """Zero como fim representa o limite exclusivo do dia civil."""
+    if closing == time.min:
+        day += timedelta(days=1)
+    return datetime.combine(day, closing, tzinfo=tz)
 
 
 def get_window_utc(
@@ -34,5 +41,5 @@ def get_window_utc(
         return []
 
     start_local = datetime.combine(target_date, row.start_time, tzinfo=tz)
-    end_local = datetime.combine(target_date, row.end_time, tzinfo=tz)
+    end_local = local_end(target_date, row.end_time, tz)
     return [(start_local, end_local)]

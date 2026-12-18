@@ -198,7 +198,7 @@ class BusinessHours(Base, UUIDPKMixin, TimestampMixin):
         UniqueConstraint("organization_id", "weekday"),
         CheckConstraint(
             "(is_open = false AND start_time IS NULL AND end_time IS NULL) OR "
-            "(is_open = true AND start_time IS NOT NULL AND end_time IS NOT NULL AND start_time < end_time)",
+            "(is_open = true AND start_time IS NOT NULL AND end_time IS NOT NULL AND (start_time < end_time OR (end_time = TIME '00:00' AND start_time > TIME '00:00')))",
             name="business_hours_open_consistency",
         ),
     )

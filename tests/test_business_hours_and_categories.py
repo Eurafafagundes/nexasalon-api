@@ -10,6 +10,7 @@ EXCLUSIVAMENTE do horário de funcionamento/regras de agendamento, não
 da jornada do profissional."""
 import uuid
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -265,7 +266,7 @@ def test_horario_de_funcionamento_recorta_jornada_do_profissional(client_as, org
     slots = resp.json()
     assert len(slots) > 0
     for slot in slots:
-        hour = datetime.fromisoformat(slot["start_at"]).astimezone(timezone.utc).hour
+        hour = datetime.fromisoformat(slot["start_at"]).astimezone(ZoneInfo(org["timezone"])).hour
         assert 9 <= hour < 12
 
 
@@ -466,3 +467,79 @@ def test_servico_sem_categoria_aparece_como_outros_servicos(client_as, org_a_act
     services_resp = c.get(f"/api/v1/public/booking/{org['slug']}/services", params={"uncategorized": True})
     assert services_resp.status_code == 200, services_resp.text
     assert {s["name"] for s in services_resp.json()} == {"Serviço Sem Categoria"}
+
+
+@pytest.mark.parametrize("end", ["18:00", "22:00", "23:00", "23:59", "00:00"])
+def test_closing_roundtrip(client_as, org_a_actor, org_b_actor, end):
+    c = client_as(org_a_actor)
+    _, pro, service = _setup_service_and_professional(c)
+    org = _enable_online_booking(c)
+    url = f"/api/v1/professionals/{pro['id']}/working-hours"
+    shifts = [{"weekday": w, "start_time": "08:00", "end_time": "00:00"} for w in range(7)]
+    assert c.put(url, json={"items": shifts}).status_code == 200
+    before = c.get(url).json()
+    _set_business_hours(c, open_start="08:00", open_end=end)
+    assert c.get(url).json() == before
+    assert all(r["end_time"] == end + ":00" for r in c.get("/api/v1/organization/business-hours").json())
+    day = _next_date_for_weekday(2)
+    slots = c.get(f"/api/v1/public/booking/{org['slug']}/availability", params={
+        "professional_id": pro["id"], "service_id": service["id"], "date": day.isoformat(),
+    }).json()
+    last = datetime.fromisoformat(slots[-1]["end_at"]).astimezone(ZoneInfo(org["timezone"]))
+    assert last.strftime("%H:%M") == ("23:45" if end == "23:59" else end)
+    assert last.date() == day + timedelta(days=int(end == "00:00"))
+    assert client_as(org_b_actor).get("/api/v1/organization/business-hours").json() == []
+
+
+@pytest.mark.parametrize("start,end", [("08:00", "08:00"), ("00:00", "00:00"), ("08:00", "07:00"), ("08:00", "02:00")])
+def test_invalid_shift(client_as, org_a_actor, start, end):
+    c = client_as(org_a_actor)
+    rows = [{"weekday": w, "is_open": True, "start_time": start, "end_time": end} for w in range(7)]
+    assert c.put("/api/v1/organization/business-hours", json={"items": rows}).status_code == 422
+
+
+def test_midnight_and_public_conflicts(client_as, org_a_actor):
+    c = client_as(org_a_actor)
+    org = _enable_online_booking(c)
+    branch, pro, svc = _setup_service_and_professional(c)
+    _set_business_hours(c, open_start="08:00", open_end="00:00")
+    day = _next_date_for_weekday(2)
+    shifts = [{"weekday": 2, "start_time": a, "end_time": b}
+              for a, b in [("09:00", "13:00"), ("14:00", "00:00")]]
+    assert c.put(f"/api/v1/professionals/{pro['id']}/working-hours", json={"items": shifts}).status_code == 200
+
+    def at(h):
+        return f"{day}T{h}:00-03:00"
+
+    block = c.post("/api/v1/schedule-blocks", json={
+        "scope": "professional", "professional_id": pro["id"], "block_type": "meeting",
+        "start_at": at("15:00"), "end_at": at("16:00"),
+    })
+    assert block.status_code == 201
+    client = c.post("/api/v1/clients", json={"name": "QA"}).json()
+    base = {"professional_id": pro["id"], "service_id": svc["id"]}
+    data = {"branch_id": branch["id"], "client_id": client["id"]}
+    for hour in ["23:00", "15:00", "13:00", "08:00", "15:00"]:
+        data["items"] = [dict(base, start_at=at(hour))]
+        normal = c.post("/api/v1/appointments", json=data)
+        if hour == "23:00":
+            assert normal.status_code == 201, normal.text
+        else:
+            assert normal.status_code in (409, 422)
+            forced = c.post("/api/v1/appointments", json=dict(data, force_overlap=True))
+            assert forced.status_code == 201, forced.text
+    assert len(c.get("/api/v1/agenda", params={"date": str(day)}).json()) == 5
+    assert c.get("/api/v1/agenda", params={"date": str(day + timedelta(days=1))}).json() == []
+    assert c.get("/api/v1/schedule-blocks", params={"date": str(day)}).json() == [block.json()]
+    p = _public()
+    headers = _auth(_register_customer(p))
+    url = f"/api/v1/public/booking/{org['slug']}"
+    slots = p.get(url + "/availability", params=dict(base, date=str(day))).json()
+    offered = {datetime.fromisoformat(s["start_at"]) for s in slots}
+    assert datetime.fromisoformat(at("10:00")) in offered
+    for hour in ["08:00", "13:00", "15:00", "23:00", "23:15", "15:30", "12:30"]:
+        assert datetime.fromisoformat(at(hour)) not in offered
+        rate_limiter.reset()
+        for extra in [{}, {"force_overlap": True}]:
+            response = p.post(url, json=dict(base, start_at=at(hour), **extra), headers=headers)
+            assert response.status_code in (409, 422), response.text

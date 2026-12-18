@@ -106,7 +106,7 @@ def _book(p, slug, svc, prof, start_at: datetime, token: str) -> dict:
 
 
 def _in_days(days: float) -> datetime:
-    return datetime.now(timezone.utc) + timedelta(days=days)
+    return datetime.now(_TZ) + timedelta(days=days)
 
 
 # ---------------------------------------------------------------------
@@ -172,7 +172,7 @@ def test_reagendamento_habilitado_funciona(client_as, org_a_actor):
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["starts_at"][:16] == new_start.isoformat()[:16]
+    assert datetime.fromisoformat(body["starts_at"]) == new_start
     assert body["service_name"] == "Corte"  # serviço permanece intacto.
     assert body["professional_name"] == "Profissional"  # profissional permanece intacto.
 
@@ -271,7 +271,11 @@ def test_configuracao_de_48_horas_nao_e_hardcoded(client_as, org_a_actor):
     _branch, prof, svc = _setup_service_and_professional(c)
     p = _public()
     token = _register_customer(p, name="Maria", phone="61911110008")
-    booking = _book(p, org["slug"], svc, prof, datetime.now(timezone.utc) + timedelta(hours=30), token)
+    # A janela de 30h pode cair no fim da jornada e cruzar a meia-noite.
+    target = datetime.now(_TZ) + timedelta(hours=30)
+    if target.hour == 23:
+        target -= timedelta(hours=1)
+    booking = _book(p, org["slug"], svc, prof, target, token)
 
     resp = p.post(
         f"/api/v1/public/booking/{org['slug']}/me/appointments/{booking['id']}/cancel",
@@ -708,8 +712,8 @@ def test_auditlog_de_reagendamento_registra_horario_anterior_e_novo(client_as, o
         )
     reschedule_log = next(log for log in logs if log.new_values.get("change_type") == "reschedule_by_customer")
     assert reschedule_log.user_id is None
-    assert reschedule_log.old_values["start_at"][:16] == old_start.isoformat()[:16]
-    assert reschedule_log.new_values["start_at"][:16] == new_start.isoformat()[:16]
+    assert datetime.fromisoformat(reschedule_log.old_values["start_at"]) == old_start
+    assert datetime.fromisoformat(reschedule_log.new_values["start_at"]) == new_start
     assert "customer_account_id" in reschedule_log.new_values
 
 
